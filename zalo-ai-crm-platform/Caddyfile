@@ -1,0 +1,28 @@
+{
+    email {$ACME_EMAIL}
+}
+
+{$N8N_DOMAIN} {
+    encode gzip zstd
+    reverse_proxy n8n:5678 {
+        flush_interval -1
+        header_up X-Real-IP {remote_host}
+        header_up X-Forwarded-Proto {scheme}
+    }
+}
+
+{$NOCODB_DOMAIN} {
+    encode gzip zstd
+    reverse_proxy nocodb:8080 {
+        header_up X-Real-IP {remote_host}
+        header_up X-Forwarded-Proto {scheme}
+    }
+}
+
+{$ZALO_GW_DOMAIN} {
+    encode gzip zstd
+    reverse_proxy zalo-personal-gateway:3000 {
+        header_up X-Real-IP {remote_host}
+        header_up X-Forwarded-Proto {scheme}
+    }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "ZaloFlow Ops — Nền tảng Zalo AI & Mini-CRM Đa Khách Hàng",
+  "description": "Hệ thống tự động hóa Zalo OA & Zalo Cá nhân đa khách hàng tích hợp n8n, Gemini 2.5 Flash, Redis, PostgreSQL và Google Sheets Mini-CRM.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

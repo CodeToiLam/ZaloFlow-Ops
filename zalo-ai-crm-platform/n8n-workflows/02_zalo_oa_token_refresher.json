@@ -1,0 +1,335 @@
+{
+  "name": "02 - Zalo OA Token Refresher (OAuth v4 + Redis Lock + Audit Log)",
+  "active": false,
+  "nodes": [
+    {
+      "id": "node-schedule-10h",
+      "name": "Schedule Every 10 Hours",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [160, 320],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 10
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "node-redis-check-lock",
+      "name": "Redis Check Refresh Lock",
+      "type": "n8n-nodes-base.redis",
+      "typeVersion": 1,
+      "position": [380, 320],
+      "credentials": {
+        "redis": {
+          "id": "REPLACE_WITH_REDIS_CRED_ID",
+          "name": "Zalo Platform Redis"
+        }
+      },
+      "parameters": {
+        "operation": "get",
+        "propertyName": "lock_active",
+        "key": "lock:zalo_token_refresh"
+      }
+    },
+    {
+      "id": "node-if-unlocked",
+      "name": "IF Lock Not Held",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [600, 320],
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "cond-no-lock",
+              "leftValue": "={{ $json.lock_active }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "empty"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "node-redis-acquire-lock",
+      "name": "Redis Acquire Lock (TTL 180s)",
+      "type": "n8n-nodes-base.redis",
+      "typeVersion": 1,
+      "position": [820, 320],
+      "credentials": {
+        "redis": {
+          "id": "REPLACE_WITH_REDIS_CRED_ID",
+          "name": "Zalo Platform Redis"
+        }
+      },
+      "parameters": {
+        "operation": "set",
+        "key": "lock:zalo_token_refresh",
+        "value": "={{ $execution.id }}",
+        "expire": true,
+        "ttl": 180
+      }
+    },
+    {
+      "id": "node-pg-load-oa-tenants",
+      "name": "Postgres Load Active Zalo OA Tenants",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1040, 320],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_POSTGRES_CRED_ID",
+          "name": "Zalo Platform Postgres"
+        }
+      },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT id, shop_name, external_id, oa_app_id, oa_secret_key, refresh_token, token_expires_at FROM public.tenants WHERE channel_type = 'zalo_oa' AND is_active = TRUE AND refresh_token IS NOT NULL ORDER BY id ASC;"
+      }
+    },
+    {
+      "id": "node-loop-tenants",
+      "name": "Loop Over Each Zalo OA",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [1280, 320],
+      "parameters": {
+        "batchSize": 1,
+        "options": {}
+      }
+    },
+    {
+      "id": "node-http-zalo-oauth",
+      "name": "POST Zalo OAuth v4 Refresh Token",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1520, 340],
+      "parameters": {
+        "method": "POST",
+        "url": "https://oauth.zaloapp.com/v4/oa/access_token",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "secret_key",
+              "value": "={{ $json.oa_secret_key }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/x-www-form-urlencoded"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "refresh_token",
+              "value": "={{ $json.refresh_token }}"
+            },
+            {
+              "name": "app_id",
+              "value": "={{ $json.oa_app_id }}"
+            },
+            {
+              "name": "grant_type",
+              "value": "refresh_token"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000
+        }
+      }
+    },
+    {
+      "id": "node-if-refresh-success",
+      "name": "IF Received New Access & Refresh Token",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1760, 340],
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "cond-has-access",
+              "leftValue": "={{ $json.access_token }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty"
+              }
+            },
+            {
+              "id": "cond-has-refresh",
+              "leftValue": "={{ $json.refresh_token }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "node-pg-update-tokens",
+      "name": "Postgres Update Tenant Tokens",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2020, 220],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_POSTGRES_CRED_ID",
+          "name": "Zalo Platform Postgres"
+        }
+      },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE public.tenants SET access_token = $1, refresh_token = $2, token_expires_at = NOW() + interval '24 hours' WHERE id = $3;",
+        "options": {
+          "queryReplacement": "={{ [$json.access_token, $json.refresh_token, $('Loop Over Each Zalo OA').first().json.id] }}"
+        }
+      }
+    },
+    {
+      "id": "node-pg-log-success",
+      "name": "Postgres Audit Log SUCCESS",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2240, 220],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_POSTGRES_CRED_ID",
+          "name": "Zalo Platform Postgres"
+        }
+      },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO public.token_refresh_logs (tenant_id, status, old_refresh_token_prefix, new_expires_at, raw_response) VALUES ($1, 'SUCCESS', $2, NOW() + interval '24 hours', $3::jsonb);",
+        "options": {
+          "queryReplacement": "={{ [$('Loop Over Each Zalo OA').first().json.id, String($('Loop Over Each Zalo OA').first().json.refresh_token || '').slice(0, 16), JSON.stringify({ expires_in: $('POST Zalo OAuth v4 Refresh Token').first().json.expires_in || 90000 })] }}"
+        }
+      }
+    },
+    {
+      "id": "node-pg-log-failed",
+      "name": "Postgres Audit Log FAILED",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2020, 480],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_POSTGRES_CRED_ID",
+          "name": "Zalo Platform Postgres"
+        }
+      },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO public.token_refresh_logs (tenant_id, status, old_refresh_token_prefix, raw_response) VALUES ($1, 'FAILED', $2, $3::jsonb);",
+        "options": {
+          "queryReplacement": "={{ [$('Loop Over Each Zalo OA').first().json.id, String($('Loop Over Each Zalo OA').first().json.refresh_token || '').slice(0, 16), JSON.stringify($json)] }}"
+        }
+      }
+    },
+    {
+      "id": "node-telegram-urgent-alert",
+      "name": "Telegram Urgent Refresh Failure Alert",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [2240, 480],
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_WITH_TELEGRAM_CRED_ID",
+          "name": "Zalo Platform Telegram Bot"
+        }
+      },
+      "parameters": {
+        "chatId": "={{ $env.ADMIN_TELEGRAM_CHAT_ID }}",
+        "text": "=🔥 KHẨN CẤP: GIA HẠN TOKEN ZALO OA THẤT BẠI\n• Shop: {{ $('Loop Over Each Zalo OA').first().json.shop_name }}\n• OA ID: {{ $('Loop Over Each Zalo OA').first().json.external_id }}\n• Mã lỗi: {{ $('POST Zalo OAuth v4 Refresh Token').first().json.error || 'UNKNOWN' }}\n• Chi tiết: {{ $('POST Zalo OAuth v4 Refresh Token').first().json.error_description || $('POST Zalo OAuth v4 Refresh Token').first().json.error_name || 'Kiểm tra token_refresh_logs' }}"
+      }
+    },
+    {
+      "id": "node-redis-release-lock",
+      "name": "Redis Release Lock",
+      "type": "n8n-nodes-base.redis",
+      "typeVersion": 1,
+      "position": [1520, 120],
+      "credentials": {
+        "redis": {
+          "id": "REPLACE_WITH_REDIS_CRED_ID",
+          "name": "Zalo Platform Redis"
+        }
+      },
+      "parameters": {
+        "operation": "delete",
+        "key": "lock:zalo_token_refresh"
+      }
+    }
+  ],
+  "connections": {
+    "Schedule Every 10 Hours": {
+      "main": [[{ "node": "Redis Check Refresh Lock", "type": "main", "index": 0 }]]
+    },
+    "Redis Check Refresh Lock": {
+      "main": [[{ "node": "IF Lock Not Held", "type": "main", "index": 0 }]]
+    },
+    "IF Lock Not Held": {
+      "main": [[{ "node": "Redis Acquire Lock (TTL 180s)", "type": "main", "index": 0 }], []]
+    },
+    "Redis Acquire Lock (TTL 180s)": {
+      "main": [[{ "node": "Postgres Load Active Zalo OA Tenants", "type": "main", "index": 0 }]]
+    },
+    "Postgres Load Active Zalo OA Tenants": {
+      "main": [[{ "node": "Loop Over Each Zalo OA", "type": "main", "index": 0 }]]
+    },
+    "Loop Over Each Zalo OA": {
+      "main": [
+        [{ "node": "Redis Release Lock", "type": "main", "index": 0 }],
+        [{ "node": "POST Zalo OAuth v4 Refresh Token", "type": "main", "index": 0 }]
+      ]
+    },
+    "POST Zalo OAuth v4 Refresh Token": {
+      "main": [[{ "node": "IF Received New Access & Refresh Token", "type": "main", "index": 0 }]]
+    },
+    "IF Received New Access & Refresh Token": {
+      "main": [
+        [{ "node": "Postgres Update Tenant Tokens", "type": "main", "index": 0 }],
+        [{ "node": "Postgres Audit Log FAILED", "type": "main", "index": 0 }]
+      ]
+    },
+    "Postgres Update Tenant Tokens": {
+      "main": [[{ "node": "Postgres Audit Log SUCCESS", "type": "main", "index": 0 }]]
+    },
+    "Postgres Audit Log SUCCESS": {
+      "main": [[{ "node": "Loop Over Each Zalo OA", "type": "main", "index": 0 }]]
+    },
+    "Postgres Audit Log FAILED": {
+      "main": [[{ "node": "Telegram Urgent Refresh Failure Alert", "type": "main", "index": 0 }]]
+    },
+    "Telegram Urgent Refresh Failure Alert": {
+      "main": [[{ "node": "Loop Over Each Zalo OA", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Ho_Chi_Minh"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": [{ "name": "zalo-ai-platform" }]
+}

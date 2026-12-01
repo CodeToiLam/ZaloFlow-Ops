@@ -1,0 +1,86 @@
+{
+  "name": "03 - Daily Health Monitor (08:00 Asia/Ho_Chi_Minh Telegram Report)",
+  "active": false,
+  "nodes": [
+    {
+      "id": "node-daily-8am",
+      "name": "Schedule Daily 08:00 VN",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [160, 320],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 8 * * *"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "node-pg-health-summary",
+      "name": "Postgres Aggregate 24h Platform Metrics",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [420, 320],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_POSTGRES_CRED_ID",
+          "name": "Zalo Platform Postgres"
+        }
+      },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n  (SELECT COUNT(*) FROM public.orders_backup WHERE created_at >= NOW() - interval '24 hours') AS orders_24h,\n  (SELECT COALESCE(SUM(total_amount), 0) FROM public.orders_backup WHERE created_at >= NOW() - interval '24 hours') AS revenue_24h,\n  (SELECT COUNT(*) FROM public.system_error_logs WHERE created_at >= NOW() - interval '24 hours') AS api_errors_24h,\n  (SELECT COALESCE(json_agg(json_build_object('shop_name', shop_name, 'external_id', external_id, 'token_expires_at', token_expires_at)), '[]'::json)\n   FROM public.tenants\n   WHERE channel_type = 'zalo_oa' AND is_active = TRUE AND (token_expires_at IS NULL OR token_expires_at < NOW() + interval '6 hours')) AS expiring_tokens,\n  (SELECT COALESCE(json_agg(json_build_object('shop_name', shop_name, 'subscription_expires_at', subscription_expires_at)), '[]'::json)\n   FROM public.tenants\n   WHERE is_active = TRUE AND subscription_expires_at IS NOT NULL AND subscription_expires_at <= NOW() + interval '3 days') AS expiring_subscriptions,\n  (SELECT COUNT(*) FROM public.token_refresh_logs WHERE status = 'FAILED' AND created_at >= NOW() - interval '24 hours') AS failed_refreshes_24h;"
+      }
+    },
+    {
+      "id": "node-format-report",
+      "name": "Format Morning Health Report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [680, 320],
+      "parameters": {
+        "jsCode": "const row = $input.first().json || {};\nconst orders = Number(row.orders_24h || 0);\nconst revenue = Number(row.revenue_24h || 0).toLocaleString('vi-VN');\nconst errors = Number(row.api_errors_24h || 0);\nconst failedRefreshes = Number(row.failed_refreshes_24h || 0);\nconst expiringTokens = Array.isArray(row.expiring_tokens) ? row.expiring_tokens : [];\nconst expiringSubs = Array.isArray(row.expiring_subscriptions) ? row.expiring_subscriptions : [];\n\nconst nowStr = new Intl.DateTimeFormat('vi-VN', {\n  timeZone: 'Asia/Ho_Chi_Minh',\n  dateStyle: 'short',\n  timeStyle: 'short'\n}).format(new Date());\n\nconst tokenLines = expiringTokens.length\n  ? expiringTokens.map((t) => `  - ${t.shop_name} (${t.external_id})`).join('\\n')\n  : '  - Không có (Tất cả token đều an toàn)';\n\nconst subLines = expiringSubs.length\n  ? expiringSubs.map((s) => `  - ${s.shop_name} (Hết hạn: ${String(s.subscription_expires_at).slice(0, 10)})`).join('\\n')\n  : '  - Không có shop nào sắp hết hạn';\n\nconst reportText = `📊 BÁO CÁO SỨC KHỎE ZALO AI PLATFORM (${nowStr})\n\n1. Kinh doanh 24h qua:\n  - Đơn hàng mới chốt: ${orders} đơn\n  - Tổng giá trị: ${revenue} VNĐ\n\n2. Kỹ thuật & Độ ổn định:\n  - Lỗi Zalo API (24h): ${errors}\n  - Gia hạn Token thất bại (24h): ${failedRefreshes}\n\n3. Token Zalo OA sắp hết hạn (< 6 tiếng):\n${tokenLines}\n\n4. Shop sắp hết hạn gói thuê (<= 3 ngày):\n${subLines}`;\n\nreturn [{ json: { report_text: reportText } }];"
+      }
+    },
+    {
+      "id": "node-send-daily-telegram",
+      "name": "Telegram Send Daily Health Report",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [940, 320],
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_WITH_TELEGRAM_CRED_ID",
+          "name": "Zalo Platform Telegram Bot"
+        }
+      },
+      "parameters": {
+        "chatId": "={{ $env.ADMIN_TELEGRAM_CHAT_ID }}",
+        "text": "={{ $json.report_text }}"
+      }
+    }
+  ],
+  "connections": {
+    "Schedule Daily 08:00 VN": {
+      "main": [[{ "node": "Postgres Aggregate 24h Platform Metrics", "type": "main", "index": 0 }]]
+    },
+    "Postgres Aggregate 24h Platform Metrics": {
+      "main": [[{ "node": "Format Morning Health Report", "type": "main", "index": 0 }]]
+    },
+    "Format Morning Health Report": {
+      "main": [[{ "node": "Telegram Send Daily Health Report", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Ho_Chi_Minh"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": [{ "name": "zalo-ai-platform" }]
+}

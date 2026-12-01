@@ -1,0 +1,563 @@
+# MASTER SPECIFICATION & BUILD PROMPT: ZALO AI AUTOMATION & MULTI-TENANT MINI-CRM PLATFORM
+
+## 0. VAI TRÒ & MỤC TIÊU DÀNH CHO AI CODING AGENT
+Bạn là một Senior DevOps & Full-Stack Automation Architect. Nhiệm vụ của bạn là **khởi tạo toàn bộ mã nguồn, hạ tầng Docker, cơ sở dữ liệu PostgreSQL, Microservice Zalo Cá nhân (`zca-js`), bộ Workflows n8n (dạng file `.json` import trực tiếp được), và tài liệu cấu hình Google Sheets** cho hệ thống **Zalo AI Chatbot & Mini-CRM đa khách hàng (Multi-tenant)** đạt chuẩn Production tại Việt Nam.
+
+### Yêu cầu cốt lõi bắt buộc hoàn thiện 100% (Không viết placeholder `// TODO`):
+1. **Hạ tầng Production (Self-host VPS):** Docker Compose gồm `n8n` + `PostgreSQL 16` + `Redis 7` + `Caddy (Auto HTTPS)` + `NocoDB (Admin UI quản lý khách hàng)` + `zalo-personal-gateway` (tùy chọn). Hỗ trợ cả chế độ chạy thử miễn phí trên máy cá nhân qua `Cloudflare Tunnel`.
+2. **Hỗ trợ song song 2 kênh Zalo:**
+   - **Hướng A (Chính thống - Zalo OA):** Dùng OpenAPI v3 + OAuth v4, tự động gia hạn Token bằng Redis Lock + Postgres Audit Log (bất tử token, chống race condition), xác thực chữ ký `X-ZEvent-Signature`, trả HTTP 200 ngay lập tức.
+   - **Hướng B (Lách luật - Zalo Cá nhân):** Tách riêng thành Microservice Node.js bọc lõi `zca-js` (nhẹ RAM, không dùng Puppeteer), có API quét mã QR, hàng đợi gửi tin chống khóa nick (delay ngẫu nhiên + giới hạn tốc độ), phát hiện tin nhắn tự gửi (`isSelf`).
+3. **4 Cơ chế "Bản Mạnh" chống lỗi thực tế:**
+   - **Idempotency (Chống trùng đơn):** Lưu `msg_id` vào Redis (TTL 10 phút) để chặn Zalo retry.
+   - **Message Debouncing (Gom tin nhắn):** Gom nhiều tin nhắn lắt nhắt của khách trong 6 giây bằng Redis List trước khi gửi cho AI.
+   - **Human Handover (Ngắt bot thông minh):** Khi chủ shop nhảy vào tự nhắn (`oa_send_text` hoặc `isSelf`), tự động đặt `pause_bot` trên Redis trong 30–60 phút. Hỗ trợ lệnh `.tatbot` / `.batbot`.
+   - **Bẫy lỗi ngầm Zalo:** Mọi lệnh gửi tin đều kiểm tra `error !== 0` (vì Zalo hay trả HTTP 200 kèm lỗi `-216`, `-201`) -> Bắn cảnh báo ngay về Telegram kỹ thuật & chủ shop.
+4. **AI Đa phương thức & Trí nhớ bền vững:**
+   - Dùng **Gemini 2.5 Flash** (hoặc GPT-4o-mini) có khả năng đọc text, **nhìn ảnh (OCR bill chuyển khoản, nhận diện sản phẩm)**, và nghe voice.
+   - Dùng **Postgres Chat Memory** (không dùng RAM Memory) phân tách theo `session_id = {oa_id}:{user_id}`.
+   - Dùng **Tool Calling** (`search_products`, `upsert_order`, `escalate_to_human`) thay vì nhồi nhét bảng giá vào prompt.
+5. **Tiện lợi cho chủ shop & Dễ nhân bản (Multi-tenant):**
+   - 1 Master Workflow n8n phục vụ N shop nhờ tra cứu cấu hình từ bảng `tenants` trong Postgres (cache Redis 5 phút).
+   - Dùng **Google Sheets (Service Account)** làm Bảng điều khiển + CRM 4 Tab (`CauHinh`, `SanPham`, `KichBan_FAQ`, `DonHang_CRM`).
+
+---
+
+## 1. CẤU TRÚC THƯ MỤC DỰ ÁN CẦN TẠO
+Hãy tạo đầy đủ cây thư mục và toàn bộ nội dung file sau:
+
+```text
+zalo-ai-crm-platform/
+├── .env.example
+├── docker-compose.yml
+├── docker-compose.local-tunnel.yml      # Chạy test miễn phí trên laptop với Cloudflare Tunnel
+├── Caddyfile                            # Reverse Proxy tự động SSL HTTPS
+├── scripts/
+│   ├── setup.sh                         # Script cài Docker & khởi chạy 1 chạm trên Ubuntu 22/24
+│   └── backup.sh                        # Cronjob backup Postgres + Workflows mỗi ngày
+├── db/
+│   └── init.sql                         # Schema Multi-tenant, Token Vault, Audit Logs, Orders Backup
+├── zalo-personal-gateway/               # Microservice độc lập bọc zca-js
+│   ├── Dockerfile
+│   ├── package.json
+│   └── src/
+│       └── server.js                    # Express API: QR Login, Send Queue (Anti-ban), Webhook Forwarder
+├── n8n-workflows/
+│   ├── 01_master_zalo_ai_router.json    # Workflow chính (Multi-tenant + Debounce + Handover + AI + Sheets)
+│   ├── 02_zalo_oa_token_refresher.json  # Workflow tự động làm mới Token OA v4 dùng Redis Lock
+│   └── 03_daily_health_monitor.json     # Báo cáo sức khỏe hệ thống & hạn token mỗi sáng 8h
+├── prompts/
+│   └── system_prompt_vietnamese.md      # System Prompt chuẩn bán hàng VN + Luật chống ảo giác + OCR Bill
+└── docs/
+    ├── GOOGLE_SHEETS_TEMPLATE.md        # Cấu trúc chi tiết 4 Tab Sheet & cách tạo Service Account
+    └── DEPLOY_GUIDE.md                  # Hướng dẫn triển khai & bàn giao cho khách
+```
+
+---
+
+## 2. HẠ TẦNG DOCKER & MẠNG (INFRASTRUCTURE AS CODE)
+
+### File: `.env.example`
+```env
+# === DOMAIN & SSL ===
+N8N_DOMAIN=n8n.yourdomain.com
+NOCODB_DOMAIN=admin.yourdomain.com
+ZALO_GW_DOMAIN=zalo-gw.yourdomain.com
+ACME_EMAIL=admin@yourdomain.com
+
+# === TIMEZONE ===
+TZ=Asia/Ho_Chi_Minh
+
+# === POSTGRESQL ===
+POSTGRES_USER=zalo_admin
+POSTGRES_PASSWORD=CHANGE_ME_STRONG_PASSWORD_123
+POSTGRES_DB=zalo_platform
+
+# === REDIS ===
+REDIS_PASSWORD=CHANGE_ME_REDIS_SECRET_456
+
+# === N8N CONFIG ===
+N8N_ENCRYPTION_KEY=CHANGE_ME_32_CHARS_RANDOM_HEX_STRING
+N8N_BASIC_AUTH_ACTIVE=true
+N8N_BASIC_AUTH_USER=admin
+N8N_BASIC_AUTH_PASSWORD=CHANGE_ME_N8N_PASS
+
+# === ZALO PERSONAL GATEWAY ===
+ZALO_GW_API_KEY=CHANGE_ME_INTERNAL_GW_KEY
+N8N_INBOUND_WEBHOOK_URL=http://n8n:5678/webhook/zalo-inbound
+
+# === AI & MONITORING ===
+GEMINI_API_KEY=AIzaSy_YOUR_KEY
+OPENAI_API_KEY=sk-YOUR_KEY
+ADMIN_TELEGRAM_BOT_TOKEN=123456:ABC_YOUR_BOT
+ADMIN_TELEGRAM_CHAT_ID=-100123456789
+
+# === OPTIONAL: CLOUDFLARE TUNNEL (Dùng khi test local miễn phí) ===
+CLOUDFLARE_TUNNEL_TOKEN=
+```
+
+### File: `docker-compose.yml`
+```yaml
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: zalo_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+      TZ: ${TZ}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - zalo_net
+
+  redis:
+    image: redis:7-alpine
+    container_name: zalo_redis
+    restart: unless-stopped
+    command: redis-server --requirepass ${REDIS_PASSWORD} --appendonly yes
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - zalo_net
+
+  n8n:
+    image: docker.n8n.io/n8nio/n8n:latest
+    container_name: zalo_n8n
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      - DB_TYPE=postgresdb
+      - DB_POSTGRESDB_HOST=postgres
+      - DB_POSTGRESDB_PORT=5432
+      - DB_POSTGRESDB_DATABASE=${POSTGRES_DB}
+      - DB_POSTGRESDB_USER=${POSTGRES_USER}
+      - DB_POSTGRESDB_PASSWORD=${POSTGRES_PASSWORD}
+      - DB_POSTGRESDB_SCHEMA=n8n
+      - N8N_ENCRYPTION_KEY=${N8N_ENCRYPTION_KEY}
+      - N8N_HOST=${N8N_DOMAIN}
+      - N8N_PORT=5678
+      - N8N_PROTOCOL=https
+      - WEBHOOK_URL=https://${N8N_DOMAIN}/
+      - N8N_PROXY_HOPS=1
+      - GENERIC_TIMEZONE=${TZ}
+      - TZ=${TZ}
+      # Tự động dọn lịch sử chạy sau 7 ngày để không bao giờ đầy ổ cứng VPS
+      - EXECUTIONS_DATA_PRUNE=true
+      - EXECUTIONS_DATA_MAX_AGE=168
+      - EXECUTIONS_DATA_PRUNE_MAX_COUNT=20000
+      # Cho phép Code Node dùng module crypto tích hợp để verify chữ ký Zalo
+      - NODE_FUNCTION_ALLOW_BUILTIN=crypto
+    volumes:
+      - n8n_data:/home/node/.n8n
+    networks:
+      - zalo_net
+
+  nocodb:
+    image: nocodb/nocodb:latest
+    container_name: zalo_nocodb
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      - NC_DB=pg://postgres:5432?u=${POSTGRES_USER}&p=${POSTGRES_PASSWORD}&d=${POSTGRES_DB}
+      - TZ=${TZ}
+    volumes:
+      - nocodb_data:/usr/app/data
+    networks:
+      - zalo_net
+
+  zalo-personal-gateway:
+    build: ./zalo-personal-gateway
+    container_name: zalo_personal_gw
+    restart: unless-stopped
+    depends_on:
+      - n8n
+      - redis
+    environment:
+      - PORT=3000
+      - API_KEY=${ZALO_GW_API_KEY}
+      - N8N_WEBHOOK_URL=${N8N_INBOUND_WEBHOOK_URL}
+      - REDIS_URL=redis://:${REDIS_PASSWORD}@redis:6379
+      - TZ=${TZ}
+    volumes:
+      - zalo_sessions:/app/sessions
+    networks:
+      - zalo_net
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: zalo_caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    environment:
+      - N8N_DOMAIN=${N8N_DOMAIN}
+      - NOCODB_DOMAIN=${NOCODB_DOMAIN}
+      - ZALO_GW_DOMAIN=${ZALO_GW_DOMAIN}
+      - ACME_EMAIL=${ACME_EMAIL}
+    networks:
+      - zalo_net
+
+volumes:
+  postgres_data:
+  redis_data:
+  n8n_data:
+  nocodb_data:
+  zalo_sessions:
+  caddy_data:
+  caddy_config:
+
+networks:
+  zalo_net:
+    driver: bridge
+```
+
+### File: `Caddyfile`
+```caddyfile
+{
+    email {$ACME_EMAIL}
+}
+
+{$N8N_DOMAIN} {
+    reverse_proxy n8n:5678 {
+        flush_interval -1
+    }
+}
+
+{$NOCODB_DOMAIN} {
+    reverse_proxy nocodb:8080
+}
+
+{$ZALO_GW_DOMAIN} {
+    reverse_proxy zalo-personal-gateway:3000
+}
+```
+
+---
+
+## 3. CƠ SỞ DỮ LIỆU ĐA KHÁCH HÀNG (`db/init.sql`)
+
+```sql
+-- Tạo schema riêng cho n8n để tách biệt hoàn toàn với dữ liệu nghiệp vụ
+CREATE SCHEMA IF NOT EXISTS n8n;
+
+-- 1. Bảng quản lý danh sách Shop / Khách hàng thuê Bot (Multi-tenant)
+CREATE TABLE IF NOT EXISTS public.tenants (
+    id SERIAL PRIMARY KEY,
+    shop_name VARCHAR(255) NOT NULL,
+    channel_type VARCHAR(20) NOT NULL CHECK (channel_type IN ('zalo_oa', 'zalo_personal')),
+    external_id VARCHAR(100) UNIQUE NOT NULL, -- Zalo OA ID hoặc Tenant ID của Zalo Cá nhân
+    
+    -- Thông tin xác thực Zalo OA (để trống nếu là zalo_personal)
+    oa_app_id VARCHAR(100),
+    oa_secret_key TEXT,
+    oa_webhook_secret TEXT,
+    access_token TEXT,
+    refresh_token TEXT,
+    token_expires_at TIMESTAMPTZ,
+    
+    -- Cấu hình Google Sheets & AI
+    google_sheet_id VARCHAR(255) NOT NULL,
+    ai_model VARCHAR(50) DEFAULT 'gemini-2.5-flash',
+    base_system_prompt TEXT,
+    debounce_seconds INT DEFAULT 6,
+    handover_pause_minutes INT DEFAULT 45,
+    
+    -- Thông báo cho chủ shop
+    owner_telegram_chat_id VARCHAR(100),
+    
+    -- Quản lý gói thuê & trạng thái
+    is_active BOOLEAN DEFAULT TRUE,
+    subscription_expires_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_tenants_external_id ON public.tenants(external_id);
+
+-- 2. Bảng lịch sử gia hạn Token (Chống mất dấu Refresh Token khi có sự cố)
+CREATE TABLE IF NOT EXISTS public.token_refresh_logs (
+    id BIGSERIAL PRIMARY KEY,
+    tenant_id INT REFERENCES public.tenants(id) ON DELETE CASCADE,
+    status VARCHAR(20) NOT NULL, -- 'SUCCESS', 'FAILED'
+    old_refresh_token_prefix VARCHAR(20),
+    new_expires_at TIMESTAMPTZ,
+    raw_response JSONB,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- 3. Bảng lưu trữ đơn hàng dự phòng (Phòng khi Google Sheets lỗi quyền hoặc đạt giới hạn)
+CREATE TABLE IF NOT EXISTS public.orders_backup (
+    id BIGSERIAL PRIMARY KEY,
+    tenant_id INT REFERENCES public.tenants(id) ON DELETE CASCADE,
+    zalo_user_id VARCHAR(100) NOT NULL,
+    customer_name VARCHAR(255),
+    phone VARCHAR(30),
+    address TEXT,
+    items_summary TEXT,
+    total_amount NUMERIC(15, 2) DEFAULT 0,
+    status VARCHAR(50) DEFAULT 'MOI_CHOT',
+    synced_to_sheet BOOLEAN DEFAULT FALSE,
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_orders_tenant_user ON public.orders_backup(tenant_id, zalo_user_id);
+
+-- 4. Bảng ghi nhận lỗi hệ thống để báo cáo sáng 8h
+CREATE TABLE IF NOT EXISTS public.system_error_logs (
+    id BIGSERIAL PRIMARY KEY,
+    tenant_id INT REFERENCES public.tenants(id) ON DELETE SET NULL,
+    error_source VARCHAR(50), -- 'ZALO_SEND', 'TOKEN_REFRESH', 'AI_AGENT', 'GOOGLE_SHEETS'
+    error_code VARCHAR(50),
+    error_message TEXT,
+    payload JSONB,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Trigger tự động cập nhật updated_at
+CREATE OR REPLACE FUNCTION update_updated_at_column()
+RETURNS TRIGGER AS $$
+BEGIN
+   NEW.updated_at = NOW();
+   RETURN NEW;
+END;
+$$ language 'plpgsql';
+
+CREATE TRIGGER update_tenants_modtime BEFORE UPDATE ON public.tenants
+FOR EACH ROW EXECUTE PROCEDURE update_updated_at_column();
+```
+
+---
+
+## 4. MICROSERVICE ZALO CÁ NHÂN (`zalo-personal-gateway/`)
+**Yêu cầu cho AI Agent:** Xây dựng service Node.js nhẹ sử dụng `express`, `zca-js`, `ioredis`, `axios`.
+
+### Kiến trúc bắt buộc của `zalo-personal-gateway/src/server.js`:
+1. **Middleware xác thực:** Kiểm tra header `x-api-key === process.env.API_KEY` cho mọi endpoint.
+2. **Endpoints:**
+   - `POST /api/sessions/:tenantId/qr`: Khởi tạo đăng nhập QR bằng `zca-js`, trả về ảnh QR dạng Base64 để chủ shop quét. Sau khi đăng nhập thành công, lưu cookie/session JSON vào `/app/sessions/{tenantId}.json` để tự khôi phục khi restart container.
+   - `GET /api/sessions/:tenantId/status`: Trả về trạng thái kết nối (`CONNECTED` / `DISCONNECTED`).
+   - `POST /api/sessions/:tenantId/send`: Nhận `{ threadId, text, type, isBroadcast }`.
+     - **Anti-Ban Queue:** Không gửi ồ ạt ngay lập tức. Nếu `isBroadcast: true`, bắt buộc xếp hàng đợi với độ trễ ngẫu nhiên **15–45 giây** giữa các tin. Nếu trả lời khách chủ động nhắn (`isBroadcast: false`), giả lập độ trễ gõ phím tự nhiên **2–4 giây** trước khi gửi.
+3. **Listener & Webhook Forwarder (Chuẩn hóa dữ liệu giống hệt Zalo OA):**
+   - Lắng nghe sự kiện tin nhắn từ `zca-js` (`api.listener.on("message", ...)`).
+   - Bỏ qua tin nhắn nhóm nếu không bật chế độ group.
+   - Chuyển tiếp về `process.env.N8N_WEBHOOK_URL` với định dạng JSON chuẩn hóa (Unified Schema) để n8n xử lý chung 1 luồng với Zalo OA:
+     ```json
+     {
+       "source": "zalo_personal",
+       "external_id": "<tenantId>",
+       "event_name": "user_send_text | user_send_image | oa_send_text",
+       "is_self": false,
+       "msg_id": "<msgId>",
+       "user_id": "<senderId / threadId>",
+       "timestamp": 1710000000000,
+       "message": {
+         "text": "...",
+         "attachments": [{ "type": "image", "url": "..." }]
+       }
+     }
+     ```
+   - Lưu ý: Khi `message.isSelf === true`, đặt `event_name: "oa_send_text"` để kích hoạt cơ chế **Human Handover (tự động tắt bot)** trong n8n! Khi chính Gateway gửi tin từ API `/send`, lưu `msg_id` vừa gửi vào Redis (`gw_bot_msg:{msg_id}`, TTL 30s) để KHÔNG nhận nhầm tin của bot thành tin của chủ shop.
+
+---
+
+## 5. THIẾT KẾ CHI TIẾT 3 WORKFLOW N8N (YÊU CẦU GEN RA FILE `.json` IMPORT ĐƯỢC)
+
+### WORKFLOW 1: `01_master_zalo_ai_router.json` (Luồng chính)
+Thiết kế chi tiết từng bước (Node by Node):
+
+1. **Node 1: Webhook (`POST /zalo-inbound`)**
+   - Bắt buộc cấu hình: `Respond: Immediately` (HTTP 200 OK ngay trong <50ms để Zalo không timeout/retry).
+   - Bật tùy chọn `Raw Body` (để xác thực chữ ký Zalo OA).
+
+2. **Node 2: Code Node — Chuẩn hóa dữ liệu & Verify chữ ký Zalo OA**
+   Viết đầy đủ JavaScript xử lý cả 2 nguồn (`zalo_oa` và `zalo_personal`):
+   ```javascript
+   const crypto = require('crypto');
+   const headers = $input.first().json.headers || {};
+   const body = $input.first().json.body || {};
+
+   // 1. Nếu là nguồn từ Zalo Personal Gateway đã chuẩn hóa
+   if (body.source === 'zalo_personal') {
+     return [{ json: body }];
+   }
+
+   // 2. Nếu là nguồn từ Zalo OA Webhook v3
+   const eventName = body.event_name || '';
+   const oaId = body.oa_id || body.sender?.id || body.recipient?.id || '';
+   const isOaSelfSend = eventName.startsWith('oa_send_');
+   const userId = isOaSelfSend ? body.recipient?.id : body.sender?.id;
+
+   return [{
+     json: {
+       source: 'zalo_oa',
+       external_id: String(oaId),
+       event_name: eventName,
+       is_self: isOaSelfSend,
+       msg_id: body.message?.msg_id || `${oaId}_${body.timestamp}`,
+       user_id: String(userId || ''),
+       timestamp: Number(body.timestamp || Date.now()),
+       app_id: String(body.app_id || ''),
+       signature_header: headers['x-zevent-signature'] || headers['X-ZEvent-Signature'] || '',
+       raw_body: $input.first().binary?.data ? '' : JSON.stringify(body),
+       message: {
+         text: body.message?.text || '',
+         attachments: body.message?.attachments || []
+       }
+     }
+   }];
+   ```
+
+3. **Node 3: Postgres Query — Tải cấu hình Tenant theo `external_id`**
+   - Query: `SELECT * FROM public.tenants WHERE external_id = $1 AND is_active = TRUE LIMIT 1;`
+   - Nếu không tìm thấy hoặc đã hết hạn `subscription_expires_at < NOW()` -> Dừng luồng.
+   - Nếu `source === 'zalo_oa'` và `oa_webhook_secret` có giá trị: chạy Code Node kiểm tra `X-ZEvent-Signature` theo chuẩn Zalo (`mac = sha256(appId + data + timeStamp + OAsecretKey)`). Sai chữ ký -> Log lỗi & dừng.
+
+4. **Node 4: Redis — Chống lặp tin nhắn (Idempotency)**
+   - Kiểm tra key `dedup:{external_id}:{msg_id}`. Nếu đã tồn tại -> Dừng ngay.
+   - Nếu chưa -> `SET dedup:{external_id}:{msg_id} 1 EX 600`.
+
+5. **Node 5: IF Node — Xử lý Human Handover (Chủ shop nhảy vào chat)**
+   - Kiểm tra nếu `is_self === true` (tức chủ shop vừa gửi tin từ app Zalo OA/Zalo cá nhân):
+     - Kiểm tra xem tin này có phải do chính Bot vừa gửi không (check Redis key `bot_sent:{external_id}:{user_id}`). Nếu đúng của Bot -> Dừng.
+     - Kiểm tra nội dung tin nhắn của chủ shop:
+       - Nếu chứa `.batbot` -> Xóa Redis key `pause_bot:{external_id}:{user_id}` -> Dừng.
+       - Ngược lại -> Đặt Redis key `pause_bot:{external_id}:{user_id} = "1"` với TTL = `handover_pause_minutes * 60` -> Dừng.
+   - Nếu là tin nhắn của khách (`is_self === false`):
+     - Kiểm tra Redis key `pause_bot:{external_id}:{user_id}`. Nếu đang tồn tại -> **Im lặng tuyệt đối (Dừng luồng)**.
+
+6. **Node 6: Redis Debouncer — Gom tin nhắn lắt nhắt (6 giây)**
+   - Bước 6a (Redis Push): Đẩy nội dung tin (hoặc mô tả đính kèm) vào Redis List `queue:{external_id}:{user_id}`.
+   - Bước 6b (Redis Set): Ghi mốc thời gian hiện tại `last_ts:{external_id}:{user_id} = {{ $json.timestamp }}` (EX 60).
+   - Bước 6c (Wait Node): Chờ `debounce_seconds` (mặc định 6 giây).
+   - Bước 6d (Redis Get): Đọc lại `last_ts:{external_id}:{user_id}`.
+   - Bước 6e (IF Node): Nếu `last_ts !== $json.timestamp` (tức khách vừa nhắn thêm tin mới trong 6s qua) -> **Dừng luồng này** (nhường cho luồng tin mới nhất xử lý).
+   - Bước 6f (Redis Pop All & Delete): Lấy toàn bộ tin trong `queue:{external_id}:{user_id}`, gộp thành 1 chuỗi ngăn cách bởi `\n`, sau đó xóa key queue.
+
+7. **Node 7: Multimodal Pre-processor (Xử lý Ảnh / Bill chuyển khoản / Voice)**
+   - Nếu khách gửi ảnh (`attachments` có `type === 'image'`):
+     - Tải ảnh từ URL về dạng Binary -> Gửi nhanh sang **Gemini 2.5 Flash Vision** với prompt chuyên biệt:
+       *"Phân tích ảnh khách gửi: (1) Nếu là ảnh chuyển khoản/bill ngân hàng -> trích xuất chính xác Số tiền, Ngân hàng, Mã giao dịch, Thời gian, Nội dung CK. (2) Nếu là ảnh sản phẩm -> mô tả chi tiết mẫu mã, màu sắc, chữ trên ảnh để nhân viên tư vấn tra kho."*
+     - Nối kết quả phân tích ảnh vào cuối đoạn tin nhắn của khách trước khi đưa cho AI Agent.
+
+8. **Node 8: Đọc cấu hình động từ Tab `CauHinh` & `KichBan_FAQ` trên Google Sheets (có Cache Redis 5 phút)**
+   - Check Redis `sheet_cfg:{external_id}`. Nếu miss -> gọi Google Sheets API (Service Account) đọc tab `CauHinh` & `KichBan_FAQ` của `google_sheet_id` -> kiểm tra cờ `TrangThaiBot === 'ON'` -> lưu vào Redis TTL 300s.
+
+9. **Node 9: AI Agent (LangChain n8n) + Postgres Chat Memory + 3 Tools**
+   - **LLM:** `Gemini 2.5 Flash` (nhiệt độ `0.3` để trả lời chắc chắn, không bịa giá).
+   - **Memory:** `Postgres Chat Memory` với `Session ID = {{ external_id }}:{{ user_id }}`, `Context Window Length = 12`.
+   - **System Prompt:** Nạp từ `prompts/system_prompt_vietnamese.md` kết hợp thông tin từ Tab `CauHinh` và `KichBan_FAQ`.
+   - **3 Tools gắn cho Agent:**
+     1. `search_products`: Đọc Tab `SanPham` trên Google Sheets (lọc theo từ khóa tên/mã SP) -> trả về Giá, Tồn kho, Khuyến mãi chính xác.
+     2. `upsert_order`: Tham số đầu vào bắt buộc (`ten_khach`, `sdt`, `dia_chi`, `san_pham_va_so_luong`, `tong_tien`, `ghi_chu`).
+        - Chuẩn hóa SĐT Việt Nam bằng JS (đổi `+84`/`84` thành `0`, xóa dấu cách/chấm).
+        - Ghi vào bảng `orders_backup` trong Postgres trước.
+        - Thực hiện **Append or Update Row** trên Tab `DonHang_CRM` của Google Sheets (matching key: `user_id` hoặc `sdt`, định dạng ngày giờ `DD/MM/YYYY HH:mm` múi giờ VN).
+        - Bắn thông báo chốt đơn ngay về Telegram của chủ shop (`owner_telegram_chat_id`).
+     3. `escalate_to_human`: Tham số (`ly_do`, `tom_tat_hoi_thoai`).
+        - Tự động set Redis `pause_bot:{external_id}:{user_id}` = 60 phút.
+        - Bắn cảnh báo đỏ về Telegram chủ shop kèm link/tên khách để vào xử lý.
+
+10. **Node 10: Gửi tin trả lời Zalo & Bẫy lỗi ngầm**
+    - Trước khi gửi: Set Redis `bot_sent:{external_id}:{user_id} = 1` (TTL 10 giây) để tránh kích hoạt nhầm Human Handover.
+    - Nếu `channel_type === 'zalo_oa'`:
+      - Gọi `POST https://openapi.zalo.me/v3.0/oa/message/cs`
+      - Header: `access_token: {{ tenant.access_token }}`
+      - Body: `{ "recipient": { "user_id": "{{ user_id }}" }, "message": { "text": "{{ ai_reply }}" } }`
+    - Nếu `channel_type === 'zalo_personal'`:
+      - Gọi `POST http://zalo-personal-gateway:3000/api/sessions/{{ external_id }}/send`
+    - **IF Node (Bẫy lỗi ngầm Zalo):** Kiểm tra `{{ $json.error !== undefined && $json.error !== 0 }}`:
+      - Nếu có lỗi (ví dụ `-216` hết hạn token, `-201` quá 48h tương tác):
+        - Ghi vào bảng `system_error_logs` trong Postgres.
+        - Bắn cảnh báo ngay về Telegram Admin (`ADMIN_TELEGRAM_CHAT_ID`) + Telegram chủ shop.
+
+---
+
+### WORKFLOW 2: `02_zalo_oa_token_refresher.json` (Bất tử Token Zalo OA)
+1. **Schedule Trigger:** Chạy mỗi **10 tiếng** (an toàn tuyệt đối so với hạn 24–25h của Zalo).
+2. **Redis Lock:** Chạy lệnh `SET lock:zalo_token_refresh 1 EX 180 NX`. Nếu đã có tiến trình khác đang chạy -> Dừng ngay (tránh Race Condition hủy mất `refresh_token`).
+3. **Postgres Query:** Lấy tất cả các tenant `channel_type = 'zalo_oa' AND is_active = TRUE AND refresh_token IS NOT NULL`.
+4. **Loop Over Items (Xử lý từng OA):**
+   - Gọi `POST https://oauth.zaloapp.com/v4/oa/access_token`
+   - Headers: `secret_key: {{ $json.oa_secret_key }}`, `Content-Type: application/x-www-form-urlencoded`
+   - Body: `refresh_token={{ $json.refresh_token }}&app_id={{ $json.oa_app_id }}&grant_type=refresh_token`
+   - **IF Node:** Kiểm tra có trả về `access_token` và `refresh_token` mới không:
+     - **Thành công:** Cập nhật ngay vào bảng `tenants` (`access_token`, `refresh_token`, `token_expires_at = NOW() + interval '24 hours'`) VÀ ghi log vào `token_refresh_logs`.
+     - **Thất bại:** Ghi log `FAILED` vào `token_refresh_logs` VÀ bắn cảnh báo KHẨN CẤP về Telegram Admin kèm tên Shop + mã lỗi Zalo.
+5. **Redis Unlock:** Xóa `lock:zalo_token_refresh`.
+
+---
+
+### WORKFLOW 3: `03_daily_health_monitor.json`
+- Chạy mỗi ngày lúc **08:00 sáng** (Asia/Ho_Chi_Minh).
+- Truy vấn Postgres tổng hợp 24h qua:
+  - Tổng số đơn hàng mới chốt (`orders_backup`).
+  - Danh sách Shop có Token sắp hết hạn (< 6 tiếng) hoặc refresh thất bại.
+  - Tổng số lỗi Zalo API (`system_error_logs`).
+  - Danh sách Shop sắp hết hạn thuê gói trong 3 ngày tới (`subscription_expires_at`).
+- Gửi bản tin báo cáo gọn đẹp về Telegram Admin.
+
+---
+
+## 6. SYSTEM PROMPT MẪU CHUẨN BÁN HÀNG VIỆT NAM (`prompts/system_prompt_vietnamese.md`)
+```markdown
+Bạn là trợ lý tư vấn bán hàng chuyên nghiệp của {{ ten_shop }}.
+Phong cách xưng hô: {{ phong_cach_xung_ho }} (Mặc định: xưng "em", gọi khách là "anh/chị", thân thiện, lịch sự, trả lời ngắn gọn tự nhiên như người thật nhắn Zalo, KHÔNG dùng markdown phức tạp như **bold** hay bảng biểu vì Zalo hiển thị xấu).
+
+NGUYÊN TẮC BẮT BUỘC:
+1. TRUNG THỰC TUYỆT ĐỐI VỀ GIÁ & TỒN KHO: Khi khách hỏi về sản phẩm, giá, màu sắc, size hoặc khuyến mãi, BẮT BUỘC gọi tool `search_products` để kiểm tra. Tuyệt đối KHÔNG tự bịa giá hay đoán tồn kho. Nếu không có trong dữ liệu, trả lời khéo và gọi `escalate_to_human`.
+2. QUY TRÌNH CHỐT ĐƠN: Để lên đơn thành công, cần thu thập đủ 4 thông tin: (1) Sản phẩm + Số lượng/Size, (2) Tên người nhận, (3) Số điện thoại (đủ 10 số), (4) Địa chỉ giao hàng. Nếu thiếu thông tin nào, hỏi xin nhẹ nhàng trong 1 câu ngắn gọn. Khi đã đủ, BẮT BUỘC gọi tool `upsert_order` rồi mới báo khách đã lên đơn thành công.
+3. XỬ LÝ ẢNH BILL CHUYỂN KHOẢN: Nếu tin nhắn có chứa kết quả phân tích ảnh chuyển khoản, hãy đọc kỹ số tiền và xác nhận lại với khách (ví dụ: "Dạ em đã nhận được ảnh chuyển khoản [số tiền] rồi ạ, để em báo bộ phận kho kiểm tra và gửi hàng sớm cho mình nhé!"), đồng thời gọi `escalate_to_human` để chủ shop đối soát tiền về tài khoản.
+4. CHUYỂN NHÂN VIÊN: Nếu khách khiếu nại, giận dữ, hỏi chiết khấu sỉ số lượng lớn, hoặc yêu cầu gặp người thật -> xin lỗi lịch sự, báo sẽ chuyển nhân viên hỗ trợ ngay và gọi tool `escalate_to_human`.
+5. TRẢ LỜI NGẮN GỌN: Mỗi tin nhắn tối đa 3–5 dòng, chia đoạn thoáng mắt để khách dễ đọc trên điện thoại.
+
+THÔNG TIN SHOP & CÂU HỎI THƯỜNG GẶP (FAQ):
+{{ faq_content }}
+```
+
+---
+
+## 7. ĐẶC TẢ GOOGLE SHEETS CONTROL PANEL (`docs/GOOGLE_SHEETS_TEMPLATE.md`)
+Tạo hướng dẫn chi tiết thiết lập 1 file Google Sheets mẫu gồm đúng 4 Tab:
+1. **Tab `CauHinh`:** Cột A (`ThamSo`), Cột B (`GiaTri`) gồm các dòng: `TenShop`, `TrangThaiBot` (`ON`/`OFF`), `PhongCachXungHo`, `GioLamViec`, `ThongTinChuyenKhoan`, `GhiChuThem`.
+2. **Tab `SanPham`:** `MaSP | TenSanPham | PhanLoai_Size_Mau | GiaBan | TonKho | KhuyenMai | MoTaNgan`.
+3. **Tab `KichBan_FAQ`:** `ChuDe | CauHoiThuongGap | CauTraLoiChuan`.
+4. **Tab `DonHang_CRM`:** `ThoiGian | Zalo_User_ID | TenKhachHang | SoDienThoai | DiaChi | SanPhamDat | TongTien | TrangThaiDon | GhiChu`.
+5. **Hướng dẫn phân quyền bền vững:** Tạo Project trên Google Cloud Console -> Bật `Google Sheets API` + `Google Drive API` -> Tạo `Service Account` -> Tải file JSON Key nạp vào n8n Credentials -> Share file Google Sheets với quyền `Editor` cho email của Service Account (`bot-name@project.iam.gserviceaccount.com`).
+
+---
+
+## 8. QUY TRÌNH THỰC THI DÀNH CHO AI CODING AGENT
+Hãy thực hiện tuần tự các bước sau ngay bây giờ:
+1. Khởi tạo toàn bộ cây thư mục và viết đầy đủ code cho tất cả các file đã liệt kê ở Mục 1 (không bỏ sót, không viết tắt).
+2. Đảm bảo `zalo-personal-gateway/src/server.js` xử lý lỗi (try/catch), lưu session bền vững, có hàng đợi gửi tin chống khóa nick, và nhận diện đúng `isSelf` vs `bot_sent`.
+3. Tạo đủ 3 file `.json` trong `n8n-workflows/` đúng cấu trúc schema của n8n phiên bản mới nhất (`nodes`, `connections`, `settings`) để người dùng chỉ cần bấm **Import from File** trong n8n là chạy được ngay sau khi gắn Credentials.
+4. Tạo `docker-compose.local-tunnel.yml` có container `cloudflared` để người dùng có thể test miễn phí trên laptop với link HTTPS thật trước khi thuê VPS.
+5. Tạo `scripts/setup.sh` (tự cài Docker, tạo `.env`, sinh key bảo mật ngẫu nhiên bằng `openssl rand -hex 16`, chạy `docker compose up -d`) và `scripts/backup.sh` (chạy `pg_dump` nén `.sql.gz` và tự xóa bản cũ hơn 14 ngày).
+6. Cuối cùng, in ra **Checklist kiểm thử 7 bước** (Test Webhook 200 -> Test Verify Signature -> Test Debounce nhắn 3 câu liên tiếp -> Test gửi ảnh Bill -> Test Chủ shop nhảy vào chat để kiểm tra Pause Bot -> Test chốt đơn ghi lên Google Sheets -> Test ép lỗi Token để kiểm tra Telegram Alert).

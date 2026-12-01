@@ -1,0 +1,141 @@
+# LiteLLM Proxy — Multi-Provider AI Gateway (Xoay vòng nhiều Key & tự nhảy hãng dự phòng)
+# Tài liệu: https://docs.litellm.ai/docs/proxy/configs
+#
+# Cách dùng trong n8n:
+#   - Tạo 1 Credential loại "OpenAI API" với:
+#       Base URL: http://litellm:4000/v1
+#       API Key:  giá trị LITELLM_MASTER_KEY trong file .env
+#   - Node AI Sales Agent dùng model:  zalo-sales-agent
+#   - Node Vision OCR dùng model:      zalo-vision-ocr
+#
+# Muốn thêm bao nhiêu key của bất kỳ nhà cung cấp nào, chỉ cần thêm block mới vào model_list
+# với cùng "model_name" — LiteLLM tự động chia tải vòng tròn và tự nhảy key/hãng khác khi dính 429/503.
+
+model_list:
+  # =========================================================================
+  # 1. NHÓM CHÍNH: zalo-sales-agent (Hỗ trợ Function Calling + Tiếng Việt tốt)
+  # =========================================================================
+
+  # Google Gemini — Key chính
+  - model_name: zalo-sales-agent
+    litellm_params:
+      model: gemini/gemini-4-hydrogen
+      api_key: os.environ/GEMINI_API_KEY
+    model_info:
+      id: gemini-primary
+
+  # Google Gemini — Key dự phòng (dự án Google Cloud khác)
+  - model_name: zalo-sales-agent
+    litellm_params:
+      model: gemini/gemini-3.1-flash-lite
+      api_key: os.environ/GEMINI_API_KEY_BACKUP
+    model_info:
+      id: gemini-backup
+
+  # OpenAI GPT-4o-mini (Hỗ trợ Tool Calling + Vision cực ổn định)
+  - model_name: zalo-sales-agent
+    litellm_params:
+      model: openai/gpt-4o-mini
+      api_key: os.environ/OPENAI_API_KEY
+    model_info:
+      id: openai-4o-mini
+
+  # Anthropic Claude 3.5 Haiku (Tư vấn tự nhiên, hỗ trợ Tool Calling + Vision)
+  - model_name: zalo-sales-agent
+    litellm_params:
+      model: anthropic/claude-3-5-haiku-latest
+      api_key: os.environ/ANTHROPIC_API_KEY
+    model_info:
+      id: claude-haiku
+
+  # OpenRouter (Cổng tổng hợp nhiều hãng: Gemini, GPT, Claude, Qwen...)
+  - model_name: zalo-sales-agent
+    litellm_params:
+      model: openrouter/openai/gpt-4o-mini
+      api_key: os.environ/OPENROUTER_API_KEY
+    model_info:
+      id: openrouter-primary
+
+  # =========================================================================
+  # 2. NHÓM DỰ PHÒNG CHI PHÍ SIÊU RẺ: zalo-sales-fallback (Text + Tool Calling)
+  # =========================================================================
+
+  # DeepSeek Chat (Giá rất rẻ, hỗ trợ Tool Calling)
+  - model_name: zalo-sales-fallback
+    litellm_params:
+      model: deepseek/deepseek-chat
+      api_key: os.environ/DEEPSEEK_API_KEY
+    model_info:
+      id: deepseek-fallback
+
+  # Groq Llama 3.3 70B (Tốc độ phản hồi cực nhanh)
+  - model_name: zalo-sales-fallback
+    litellm_params:
+      model: groq/llama-3.3-70b-versatile
+      api_key: os.environ/GROQ_API_KEY
+    model_info:
+      id: groq-fallback
+
+  # =========================================================================
+  # 3. NHÓM ĐỌC ẢNH BILL CHUYỂN KHOẢN: zalo-vision-ocr (Bắt buộc có Vision)
+  # =========================================================================
+
+  - model_name: zalo-vision-ocr
+    litellm_params:
+      model: gemini/gemini-4-hydrogen
+      api_key: os.environ/GEMINI_API_KEY
+    model_info:
+      id: vision-gemini-primary
+
+  - model_name: zalo-vision-ocr
+    litellm_params:
+      model: gemini/gemini-3.1-flash-lite
+      api_key: os.environ/GEMINI_API_KEY_BACKUP
+    model_info:
+      id: vision-gemini-backup
+
+  - model_name: zalo-vision-ocr
+    litellm_params:
+      model: openai/gpt-4o-mini
+      api_key: os.environ/OPENAI_API_KEY
+    model_info:
+      id: vision-openai
+
+  - model_name: zalo-vision-ocr
+    litellm_params:
+      model: openrouter/openai/gpt-4o-mini
+      api_key: os.environ/OPENROUTER_API_KEY
+    model_info:
+      id: vision-openrouter
+
+router_settings:
+  # Chiến lược chia tải tối ưu tốc độ: ưu tiên key/hãng có độ trễ thấp nhất (TTFT nhanh nhất)
+  routing_strategy: latency-based-routing
+  # Tự động thử lại & tạm cách ly key/hãng bị lỗi 429/503 trong 60 giây
+  num_retries: 2
+  timeout: 12
+  allowed_fails: 2
+  cooldown_time: 60
+  # Tự động nhảy sang nhóm dự phòng (DeepSeek / Groq) nếu toàn bộ nhóm chính gặp sự cố
+  fallbacks:
+    - zalo-sales-agent: ["zalo-sales-fallback"]
+  # Dùng chung Redis của hệ thống để đồng bộ độ trễ & trạng thái cooldown/rate-limit
+  redis_host: redis
+  redis_port: 6379
+  redis_password: os.environ/REDIS_PASSWORD
+
+litellm_settings:
+  # Bật Redis Semantic/Exact Cache 5 phút cho câu hỏi lặp lại (<15ms, 0 token)
+  cache: true
+  cache_params:
+    type: redis
+    host: redis
+    port: 6379
+    password: os.environ/REDIS_PASSWORD
+    ttl: 300
+  drop_params: true
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  # Bỏ dấu # ở dòng dưới nếu muốn bật giao diện Admin UI & tạo Virtual Key giới hạn ngân sách theo từng shop:
+  # database_url: os.environ/LITELLM_DATABASE_URL

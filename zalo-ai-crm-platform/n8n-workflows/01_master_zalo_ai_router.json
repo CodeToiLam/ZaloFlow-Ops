@@ -1,0 +1,2717 @@
+{
+  "name": "01 - Master Zalo AI Router (Multi-Tenant + Debounce + Handover + Sheets CRM)",
+  "active": false,
+  "nodes": [
+    {
+      "id": "node-webhook-inbound",
+      "name": "Webhook Zalo Inbound",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        160,
+        420
+      ],
+      "webhookId": "zalo-inbound-master",
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "zalo-inbound",
+        "responseMode": "onReceived",
+        "responseData": "noData",
+        "options": {
+          "rawBody": true,
+          "responseCode": 200
+        }
+      }
+    },
+    {
+      "id": "node-normalize-payload",
+      "name": "Normalize Zalo OA & Personal",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        380,
+        420
+      ],
+      "parameters": {
+        "jsCode": "const headers = $input.first().json.headers || {};\nconst body = $input.first().json.body || {};\n\n// 1. Nguồn từ Zalo Personal Gateway đã chuẩn hóa\nif (body.source === 'zalo_personal') {\n  return [{\n    json: {\n      ...body,\n      app_id: '',\n      signature_header: '',\n      raw_body: ''\n    }\n  }];\n}\n\n// 2. Nguồn từ Zalo OA Webhook v3\nconst eventName = body.event_name || '';\nconst oaId = body.oa_id || body.sender?.id || body.recipient?.id || '';\nconst isOaSelfSend = eventName.startsWith('oa_send_');\nconst userId = isOaSelfSend ? body.recipient?.id : body.sender?.id;\n\nlet rawBodyStr = '';\nif ($input.first().binary?.data?.data) {\n  rawBodyStr = Buffer.from($input.first().binary.data.data, 'base64').toString('utf8');\n} else {\n  rawBodyStr = JSON.stringify(body);\n}\n\nreturn [{\n  json: {\n    source: 'zalo_oa',\n    external_id: String(oaId),\n    event_name: eventName,\n    is_self: isOaSelfSend,\n    msg_id: body.message?.msg_id || `${oaId}_${body.timestamp || Date.now()}`,\n    user_id: String(userId || ''),\n    timestamp: Number(body.timestamp || Date.now()),\n    app_id: String(body.app_id || ''),\n    signature_header: headers['x-zevent-signature'] || headers['X-ZEvent-Signature'] || '',\n    raw_body: rawBodyStr,\n    message: {\n      text: body.message?.text || '',\n      attachments: body.message?.attachments || []\n    }\n  }\n}];"
+      }
+    },
+    {
+      "id": "node-load-tenant",
+      "name": "Postgres Load Tenant",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        600,
+        420
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_POSTGRES_CRED_ID",
+          "name": "Zalo Platform Postgres"
+        }
+      },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM public.tenants WHERE external_id = $1 AND is_active = TRUE AND (subscription_expires_at IS NULL OR subscription_expires_at > NOW()) LIMIT 1;",
+        "options": {
+          "queryReplacement": "={{ [$json.external_id] }}"
+        }
+      }
+    },
+    {
+      "id": "node-verify-signature",
+      "name": "Verify Tenant & X-ZEvent-Signature",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        820,
+        420
+      ],
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst event = $('Normalize Zalo OA & Personal').first().json;\nconst tenant = $input.first().json;\n\nif (!tenant || !tenant.id) {\n  return [{ json: { valid: false, reason: 'TENANT_NOT_FOUND_OR_EXPIRED', event } }];\n}\n\nlet signatureValid = true;\nlet computedMac = '';\n\nif (event.source === 'zalo_oa' && tenant.oa_webhook_secret) {\n  const received = String(event.signature_header || '').replace(/^mac=/i, '').trim();\n  const rawStr = `${event.app_id}${event.raw_body}${event.timestamp}${tenant.oa_webhook_secret}`;\n  computedMac = crypto.createHash('sha256').update(rawStr).digest('hex');\n  signatureValid = received.length > 0 && computedMac.toLowerCase() === received.toLowerCase();\n}\n\nreturn [{\n  json: {\n    valid: signatureValid,\n    reason: signatureValid ? 'OK' : 'SIGNATURE_INVALID',\n    computed_mac: computedMac,\n    event,\n    tenant\n  }\n}];"
+      }
+    },
+    {
+      "id": "node-if-valid-sig",
+      "name": "IF Signature & Tenant Valid",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1040,
+        420
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-sig-valid",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "node-log-invalid-sig",
+      "name": "Log Invalid Signature",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1260,
+        620
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_POSTGRES_CRED_ID",
+          "name": "Zalo Platform Postgres"
+        }
+      },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO public.system_error_logs (tenant_id, error_source, error_code, error_message, payload) VALUES ($1, 'SIGNATURE_INVALID', '403', $2, $3::jsonb);",
+        "options": {
+          "queryReplacement": "={{ [$json.tenant?.id || null, $json.reason, JSON.stringify($json.event || {})] }}"
+        }
+      }
+    },
+    {
+      "id": "node-redis-dedup-get",
+      "name": "Redis Check Dedup msg_id",
+      "type": "n8n-nodes-base.redis",
+      "typeVersion": 1,
+      "position": [
+        1260,
+        380
+      ],
+      "credentials": {
+        "redis": {
+          "id": "REPLACE_WITH_REDIS_CRED_ID",
+          "name": "Zalo Platform Redis"
+        }
+      },
+      "parameters": {
+        "operation": "get",
+        "propertyName": "dedup_hit",
+        "key": "=dedup:{{ $json.event.external_id }}:{{ $json.event.msg_id }}"
+      }
+    },
+    {
+      "id": "node-if-not-dup",
+      "name": "IF Not Duplicate",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1460,
+        380
+      ],
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "cond-dedup",
+              "leftValue": "={{ $json.dedup_hit }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "empty"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "node-redis-dedup-set",
+      "name": "Redis Set Dedup TTL 600s",
+      "type": "n8n-nodes-base.redis",
+      "typeVersion": 1,
+      "position": [
+        1660,
+        360
+      ],
+      "credentials": {
+        "redis": {
+          "id": "REPLACE_WITH_REDIS_CRED_ID",
+          "name": "Zalo Platform Redis"
+        }
+      },
+      "parameters": {
+        "operation": "set",
+        "key": "=dedup:{{ $('Verify Tenant & X-ZEvent-Signature').first().json.event.external_id }}:{{ $('Verify Tenant & X-ZEvent-Signature').first().json.event.msg_id }}",
+        "value": "1",
+        "expire": true,
+        "ttl": 600
+      }
+    },
+    {
+      "id": "node-if-is-self",
+      "name": "IF Shop Owner Sent (is_self)",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1880,
+        360
+      ],
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "cond-is-self",
+              "leftValue": "={{ $('Verify Tenant & X-ZEvent-Signature').first().json.event.is_self }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "node-redis-check-botsent",
+      "name": "Redis Check bot_sent Echo",
+      "type": "n8n-nodes-base.redis",
+      "typeVersion": 1,
+      "position": [
+        2100,
+        140
+      ],
+      "credentials": {
+        "redis": {
+          "id": "REPLACE_WITH_REDIS_CRED_ID",
+          "name": "Zalo Platform Redis"
+        }
+      },
+      "parameters": {
+        "operation": "get",
+        "propertyName": "bot_sent_flag",
+        "key": "=bot_sent:{{ $('Verify Tenant & X-ZEvent-Signature').first().json.event.external_id }}:{{ $('Verify Tenant & X-ZEvent-Signature').first().json.event.user_id }}"
+      }
+    },
+    {
+      "id": "node-if-human-owner",
+      "name": "IF Real Owner (Not Bot Echo)",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2320,
+        140
+      ],
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "cond-not-bot-echo",
+              "leftValue": "={{ $json.bot_sent_flag }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "empty"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "node-if-resume-cmd",
+      "name": "IF Owner Typed .batbot",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2540,
+        140
+      ],
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "cond-batbot",
+              "leftValue": "={{ $('Verify Tenant & X-ZEvent-Signature').first().json.event.message.text.toLowerCase() }}",
+              "rightValue": ".batbot",
+              "operator": {
+                "type": "string",
+                "operation": "contains"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "node-redis-unpause",
+      "name": "Redis Delete pause_bot",
+      "type": "n8n-nodes-base.redis",
+      "typeVersion": 1,
+      "position": [
+        2780,
+        40
+      ],
+      "credentials": {
+        "redis": {
+          "id": "REPLACE_WITH_REDIS_CRED_ID",
+          "name": "Zalo Platform Redis"
+        }
+      },
+      "parameters": {
+        "operation": "delete",
+        "key": "=pause_bot:{{ $('Verify Tenant & X-ZEvent-Signature').first().json.event.external_id }}:{{ $('Verify Tenant & X-ZEvent-Signature').first().json.event.user_id }}"
+      }
+    },
+    {
+      "id": "node-redis-pause",
+      "name": "Redis Set pause_bot (Handover)",
+      "type": "n8n-nodes-base.redis",
+      "typeVersion": 1,
+      "position": [
+        2780,
+        220
+      ],
+      "credentials": {
+        "redis": {
+          "id": "REPLACE_WITH_REDIS_CRED_ID",
+          "name": "Zalo Platform Redis"
+        }
+      },
+      "parameters": {
+        "operation": "set",
+        "key": "=pause_bot:{{ $('Verify Tenant & X-ZEvent-Signature').first().json.event.external_id }}:{{ $('Verify Tenant & X-ZEvent-Signature').first().json.event.user_id }}",
+        "value": "1",
+        "expire": true,
+        "ttl": "={{ ($('Verify Tenant & X-ZEvent-Signature').first().json.tenant.handover_pause_minutes || 45) * 60 }}"
+      }
+    },
+    {
+      "id": "node-redis-check-paused",
+      "name": "Redis Check pause_bot",
+      "type": "n8n-nodes-base.redis",
+      "typeVersion": 1,
+      "position": [
+        2100,
+        460
+      ],
+      "credentials": {
+        "redis": {
+          "id": "REPLACE_WITH_REDIS_CRED_ID",
+          "name": "Zalo Platform Redis"
+        }
+      },
+      "parameters": {
+        "operation": "get",
+        "propertyName": "is_paused",
+        "key": "=pause_bot:{{ $('Verify Tenant & X-ZEvent-Signature').first().json.event.external_id }}:{{ $('Verify Tenant & X-ZEvent-Signature').first().json.event.user_id }}"
+      }
+    },
+    {
+      "id": "node-if-not-paused",
+      "name": "IF Bot Not Paused",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2320,
+        460
+      ],
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "cond-not-paused",
+              "leftValue": "={{ $json.is_paused }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "empty"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "node-debounce-push",
+      "name": "Redis Push Debounce Queue",
+      "type": "n8n-nodes-base.redis",
+      "typeVersion": 1,
+      "position": [
+        2540,
+        460
+      ],
+      "credentials": {
+        "redis": {
+          "id": "REPLACE_WITH_REDIS_CRED_ID",
+          "name": "Zalo Platform Redis"
+        }
+      },
+      "parameters": {
+        "operation": "push",
+        "list": "=queue:{{ $('Verify Tenant & X-ZEvent-Signature').first().json.event.external_id }}:{{ $('Verify Tenant & X-ZEvent-Signature').first().json.event.user_id }}",
+        "messageData": "={{ JSON.stringify($('Verify Tenant & X-ZEvent-Signature').first().json.event.message) }}",
+        "tail": true
+      }
+    },
+    {
+      "id": "node-debounce-set-ts",
+      "name": "Redis Set last_ts",
+      "type": "n8n-nodes-base.redis",
+      "typeVersion": 1,
+      "position": [
+        2740,
+        460
+      ],
+      "credentials": {
+        "redis": {
+          "id": "REPLACE_WITH_REDIS_CRED_ID",
+          "name": "Zalo Platform Redis"
+        }
+      },
+      "parameters": {
+        "operation": "set",
+        "key": "=last_ts:{{ $('Verify Tenant & X-ZEvent-Signature').first().json.event.external_id }}:{{ $('Verify Tenant & X-ZEvent-Signature').first().json.event.user_id }}",
+        "value": "={{ String($('Verify Tenant & X-ZEvent-Signature').first().json.event.timestamp) }}",
+        "expire": true,
+        "ttl": 60
+      }
+    },
+    {
+      "id": "node-debounce-wait",
+      "name": "Wait Debounce Window (3s)",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        2940,
+        460
+      ],
+      "parameters": {
+        "amount": "={{ $('Verify Tenant & X-ZEvent-Signature').first().json.tenant.debounce_seconds || 3 }}",
+        "unit": "seconds"
+      }
+    },
+    {
+      "id": "node-debounce-get-ts",
+      "name": "Redis Get Latest last_ts",
+      "type": "n8n-nodes-base.redis",
+      "typeVersion": 1,
+      "position": [
+        3140,
+        460
+      ],
+      "credentials": {
+        "redis": {
+          "id": "REPLACE_WITH_REDIS_CRED_ID",
+          "name": "Zalo Platform Redis"
+        }
+      },
+      "parameters": {
+        "operation": "get",
+        "propertyName": "latest_ts",
+        "key": "=last_ts:{{ $('Verify Tenant & X-ZEvent-Signature').first().json.event.external_id }}:{{ $('Verify Tenant & X-ZEvent-Signature').first().json.event.user_id }}"
+      }
+    },
+    {
+      "id": "node-if-latest-msg",
+      "name": "IF Latest Message In Burst",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        3340,
+        460
+      ],
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "cond-latest-ts",
+              "leftValue": "={{ String($json.latest_ts) }}",
+              "rightValue": "={{ String($('Verify Tenant & X-ZEvent-Signature').first().json.event.timestamp) }}",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "node-debounce-read-queue",
+      "name": "Redis Read Queue Batch",
+      "type": "n8n-nodes-base.redis",
+      "typeVersion": 1,
+      "position": [
+        3540,
+        460
+      ],
+      "credentials": {
+        "redis": {
+          "id": "REPLACE_WITH_REDIS_CRED_ID",
+          "name": "Zalo Platform Redis"
+        }
+      },
+      "parameters": {
+        "operation": "get",
+        "propertyName": "queued_messages",
+        "key": "=queue:{{ $('Verify Tenant & X-ZEvent-Signature').first().json.event.external_id }}:{{ $('Verify Tenant & X-ZEvent-Signature').first().json.event.user_id }}"
+      }
+    },
+    {
+      "id": "node-debounce-clear-queue",
+      "name": "Redis Clear Queue",
+      "type": "n8n-nodes-base.redis",
+      "typeVersion": 1,
+      "position": [
+        3740,
+        460
+      ],
+      "credentials": {
+        "redis": {
+          "id": "REPLACE_WITH_REDIS_CRED_ID",
+          "name": "Zalo Platform Redis"
+        }
+      },
+      "parameters": {
+        "operation": "delete",
+        "key": "=queue:{{ $('Verify Tenant & X-ZEvent-Signature').first().json.event.external_id }}:{{ $('Verify Tenant & X-ZEvent-Signature').first().json.event.user_id }}"
+      }
+    },
+    {
+      "id": "node-merge-batch-text",
+      "name": "Merge Debounced Text & Attachments",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3940,
+        460
+      ],
+      "parameters": {
+        "jsCode": "const rawQueue = $('Redis Read Queue Batch').first().json.queued_messages;\nconst ctx = $('Verify Tenant & X-ZEvent-Signature').first().json;\nconst items = Array.isArray(rawQueue) ? rawQueue : [rawQueue].filter(Boolean);\n\nconst texts = [];\nconst imageUrls = [];\n\nfor (const entry of items) {\n  try {\n    const parsed = typeof entry === 'string' ? JSON.parse(entry) : entry;\n    if (parsed?.text) texts.push(parsed.text.trim());\n    if (Array.isArray(parsed?.attachments)) {\n      for (const att of parsed.attachments) {\n        const url = att.payload?.url || att.url || '';\n        if (att.type === 'image' && url) imageUrls.push(url);\n      }\n    }\n  } catch {\n    if (typeof entry === 'string' && entry.trim()) texts.push(entry.trim());\n  }\n}\n\nreturn [{\n  json: {\n    combined_text: texts.join('\\n') || (imageUrls.length > 0 ? '[Khách hàng gửi hình ảnh]' : ''),\n    has_image: imageUrls.length > 0,\n    first_image_url: imageUrls[0] || '',\n    image_urls: imageUrls,\n    session_id: `${ctx.event.external_id}:${ctx.event.user_id}`,\n    event: ctx.event,\n    tenant: ctx.tenant\n  }\n}];"
+      }
+    },
+    {
+      "id": "node-redis-sheets-cache-get",
+      "name": "Redis Get Sheets Cache (5m)",
+      "type": "n8n-nodes-base.redis",
+      "typeVersion": 1,
+      "position": [
+        4160,
+        460
+      ],
+      "credentials": {
+        "redis": {
+          "id": "REPLACE_WITH_REDIS_CRED_ID",
+          "name": "Zalo Platform Redis"
+        }
+      },
+      "parameters": {
+        "operation": "get",
+        "propertyName": "sheets_ctx_json",
+        "key": "=sheets_ctx:{{ $json.tenant.external_id }}"
+      }
+    },
+    {
+      "id": "node-if-sheets-cache-hit",
+      "name": "IF Sheets Cache Hit",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        4360,
+        460
+      ],
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "cond-sheets-cache",
+              "leftValue": "={{ $json.sheets_ctx_json }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "node-sheets-read-config",
+      "name": "Google Sheets Read CauHinh",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "continueOnFail": true,
+      "position": [
+        4580,
+        620
+      ],
+      "credentials": {
+        "googleApi": {
+          "id": "REPLACE_WITH_GOOGLE_SA_CRED_ID",
+          "name": "Google Service Account"
+        }
+      },
+      "parameters": {
+        "authentication": "serviceAccount",
+        "operation": "read",
+        "documentId": "={{ $('Merge Debounced Text & Attachments').first().json.tenant.google_sheet_id }}",
+        "sheetName": "={{ $('Merge Debounced Text & Attachments').first().json.tenant.sheet_mapping?.tabs?.config || 'CauHinh' }}"
+      }
+    },
+    {
+      "id": "node-sheets-read-faq",
+      "name": "Google Sheets Read KichBan_FAQ",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "continueOnFail": true,
+      "position": [
+        4780,
+        620
+      ],
+      "credentials": {
+        "googleApi": {
+          "id": "REPLACE_WITH_GOOGLE_SA_CRED_ID",
+          "name": "Google Service Account"
+        }
+      },
+      "parameters": {
+        "authentication": "serviceAccount",
+        "operation": "read",
+        "documentId": "={{ $('Merge Debounced Text & Attachments').first().json.tenant.google_sheet_id }}",
+        "sheetName": "={{ $('Merge Debounced Text & Attachments').first().json.tenant.sheet_mapping?.tabs?.faq || 'KichBan_FAQ' }}"
+      }
+    },
+    {
+      "id": "node-pack-sheets-cache",
+      "name": "Pack Sheets Cache Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        4980,
+        620
+      ],
+      "parameters": {
+        "jsCode": "const rawCfg = $('Google Sheets Read CauHinh').all().map((i) => i.json);\nconst rawFaq = $('Google Sheets Read KichBan_FAQ').all().map((i) => i.json);\nconst ctx = $('Merge Debounced Text & Attachments').first().json;\nconst cfgError = rawCfg.find((r) => r && r.error)?.error || '';\nconst faqError = rawFaq.find((r) => r && r.error)?.error || '';\nconst cfgRows = rawCfg.filter((r) => r && !r.error);\nconst faqRows = rawFaq.filter((r) => r && !r.error);\nconst sheetError = [cfgError, faqError].filter(Boolean).join(' | ');\nreturn [{ json: { external_id: ctx.tenant.external_id, sheet_error: sheetError, sheets_cache_payload: JSON.stringify({ cfgRows, faqRows, sheetError }) } }];"
+      }
+    },
+    {
+      "id": "node-redis-sheets-cache-set",
+      "name": "Redis Set Sheets Cache (300s)",
+      "type": "n8n-nodes-base.redis",
+      "typeVersion": 1,
+      "position": [
+        5180,
+        620
+      ],
+      "credentials": {
+        "redis": {
+          "id": "REPLACE_WITH_REDIS_CRED_ID",
+          "name": "Zalo Platform Redis"
+        }
+      },
+      "parameters": {
+        "operation": "set",
+        "key": "=sheets_ctx:{{ $json.external_id }}",
+        "value": "={{ $json.sheets_cache_payload }}",
+        "expire": true,
+        "ttl": "={{ $json.sheet_error ? 30 : 300 }}"
+      }
+    },
+    {
+      "id": "node-build-system-prompt",
+      "name": "Build Dynamic Vietnamese System Prompt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        5400,
+        460
+      ],
+      "parameters": {
+        "jsCode": "const ctx = $('Merge Debounced Text & Attachments').first().json;\nconst cachedRaw = $('Redis Get Sheets Cache (5m)').first()?.json?.sheets_ctx_json;\nlet cfgRows = [];\nlet faqRows = [];\nlet sheetError = '';\nif (cachedRaw) {\n  try {\n    const parsed = typeof cachedRaw === 'string' ? JSON.parse(cachedRaw) : cachedRaw;\n    cfgRows = Array.isArray(parsed.cfgRows) ? parsed.cfgRows : [];\n    faqRows = Array.isArray(parsed.faqRows) ? parsed.faqRows : [];\n    sheetError = String(parsed.sheetError || '');\n  } catch {}\n} else {\n  const rawCfg = $('Google Sheets Read CauHinh').all().map((i) => i.json);\n  const rawFaq = $('Google Sheets Read KichBan_FAQ').all().map((i) => i.json);\n  sheetError = [rawCfg.find((r) => r?.error)?.error, rawFaq.find((r) => r?.error)?.error].filter(Boolean).join(' | ');\n  cfgRows = rawCfg.filter((r) => r && !r.error);\n  faqRows = rawFaq.filter((r) => r && !r.error);\n}\n\nconst normKey = (s) => String(s || '').normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').replace(/[đĐ]/g, 'd').toLowerCase().replace(/[^a-z0-9]/g, '');\nconst isErrCell = (v) => /^#(REF!|N\\/A|VALUE!|NAME\\?|ERROR!|DIV\\/0!)$/i.test(String(v || '').trim());\nconst pickField = (row, aliases) => {\n  for (const [k, v] of Object.entries(row || {})) {\n    if (aliases.includes(normKey(k)) && !isErrCell(v)) return String(v ?? '').trim();\n  }\n  return '';\n};\n\nconst cfg = {};\nfor (const row of cfgRows) {\n  const k = pickField(row, ['thamso', 'key', 'tenbien', 'muc', 'cauhinh']);\n  const v = pickField(row, ['giatri', 'value', 'noidung']);\n  if (k && v) cfg[k] = v;\n}\n\nconst botEnabled = (cfg.TrangThaiBot || 'ON').toUpperCase() === 'ON';\nconst faqLines = faqRows\n  .map((r) => {\n    const chuDe = pickField(r, ['chude', 'nhom', 'danhmuc', 'topic']) || 'Chung';\n    const cauHoi = pickField(r, ['cauhoithuonggap', 'cauhoi', 'question', 'tukhoa']);\n    const traLoi = pickField(r, ['cautraloichuan', 'cautraloi', 'traloi', 'answer', 'noidung']);\n    if (!cauHoi && !traLoi) return '';\n    return `- [${chuDe}] Hỏi: ${cauHoi} -> Đáp: ${traLoi}`;\n  })\n  .filter(Boolean)\n  .join('\\n');\n\nconst systemPrompt = `Bạn là trợ lý tư vấn bán hàng chuyên nghiệp của ${cfg.TenShop || ctx.tenant.shop_name}.\nPhong cách xưng hô: ${cfg.PhongCachXungHo || 'xưng em, gọi anh/chị, thân thiện, ngắn gọn tự nhiên, không dùng markdown phức tạp'}.\nGiờ làm việc: ${cfg.GioLamViec || '08:30 - 21:30'}.\nThông tin chuyển khoản: ${cfg.ThongTinChuyenKhoan || 'Liên hệ nhân viên'}.\nGhi chú shop: ${cfg.GhiChuThem || ''}.\n\nNGUYÊN TẮC BẮT BUỘC:\n1. TRUNG THỰC TUYỆT ĐỐI VỀ GIÁ & TỒN KHO: Luôn gọi tool search_products trước khi báo giá/size/tồn kho.\n2. QUY TRÌNH CHỐT ĐƠN: Thu thập đủ 4 thông tin (Sản phẩm + Size/SL, Tên, SĐT 10 số, Địa chỉ) rồi BẮT BUỘC gọi tool upsert_order.\n3. XỬ LÝ ẢNH BILL CHUYỂN KHOẢN: Xác nhận số tiền với khách và gọi tool escalate_to_human để chủ shop đối soát.\n4. CHUYỂN NHÂN VIÊN: Khách khiếu nại, hỏi sỉ số lượng lớn hoặc yêu cầu gặp người thật -> gọi escalate_to_human.\n5. TRẢ LỜI NGẮN GỌN: 3-5 dòng thoáng mắt.\n\nTHÔNG TIN SHOP & FAQ:\n${faqLines}`;\n\nreturn [{\n  json: {\n    ...ctx,\n    cfg,\n    sheet_error: sheetError,\n    bot_enabled: botEnabled,\n    system_prompt: systemPrompt\n  }\n}];"
+      }
+    },
+    {
+      "id": "node-if-bot-on",
+      "name": "IF TrangThaiBot == ON",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        5620,
+        460
+      ],
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "cond-bot-on",
+              "leftValue": "={{ $json.bot_enabled }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "node-zero-cost-rule-filter",
+      "name": "Zero-Cost Rule Filter (0đ)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        5840,
+        460
+      ],
+      "parameters": {
+        "jsCode": "const ctx = $input.first().json;\nconst raw = String(ctx.combined_text || '').trim();\nconst cfg = ctx.cfg || {};\nconst shopName = cfg.TenShop || ctx.tenant?.shop_name || 'Shop';\n\nif (ctx.has_image || !raw) {\n  return [{ json: { ...ctx, rule_action: ctx.has_image ? 'PASS_TO_AI' : 'SILENT_IGNORE', free_reply: '' } }];\n}\n\nconst ascii = raw.normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').replace(/[đĐ]/g, 'd').toLowerCase().trim();\nconst cleaned = ascii.replace(/[!?.~,;:]+/g, ' ').replace(/\\s+/g, ' ').trim();\n\nif (/\\b0\\d{8,9}\\b|\\+84\\d{8,9}/.test(raw) || /\\bváy\\b/.test(raw.toLowerCase()) || /\\b(gia|size|mau|ton|con hang|dat hang|len don|ship|ao|quan|dam|tui|giay|mua|combo)\\b/.test(cleaned)) {\n  return [{ json: { ...ctx, rule_action: 'PASS_TO_AI', free_reply: '' } }];\n}\n\nif (!/[a-z0-9]/.test(cleaned) || /^(ok|oke|okie|okay|da|vang|da vang|da ok|vang a|da a|uh|uk|um|roi|duoc|duoc a|tot|like)$/.test(cleaned)) {\n  return [{ json: { ...ctx, rule_action: 'SILENT_IGNORE', free_reply: '' } }];\n}\n\nif (/^(cam on|cam on shop|cam on em|cam on ad|thanks|thank you|tks|ty)$/.test(cleaned)) {\n  return [{ json: { ...ctx, rule_action: 'REPLY_FREE', free_reply: `Dạ không có gì ạ! Cần ${shopName} hỗ trợ thêm mẫu nào anh/chị cứ nhắn em ngay nhé.` } }];\n}\n\nif (/^(alo|a lo|shop oi|shop|ad oi|ad|admin oi|hello|hi|chao|chao shop|chao em|xin chao|check ib|check inbox|co ai khong|tu van|tu van giup em|tu van voi)$/.test(cleaned)) {\n  return [{ json: { ...ctx, rule_action: 'REPLY_FREE', free_reply: `Dạ ${shopName} chào anh/chị ạ! Anh/chị đang quan tâm mẫu nào hoặc cần kiểm tra size/giá sản phẩm nào cứ nhắn em tư vấn ngay nhé.` } }];\n}\n\nif (cleaned.length <= 50 && /(gio mo cua|gio dong cua|may gio mo|may gio dong|gio lam viec)/.test(cleaned)) {\n  return [{ json: { ...ctx, rule_action: 'REPLY_FREE', free_reply: `Dạ giờ làm việc của ${shopName} là: ${cfg.GioLamViec || '08:30 - 21:30'}. Anh/chị cần tư vấn mẫu nào em hỗ trợ ngay nhé!` } }];\n}\n\nif (cleaned.length <= 50 && /(so tai khoan|stk|thong tin chuyen khoan|chuyen khoan vao dau)/.test(cleaned)) {\n  return [{ json: { ...ctx, rule_action: 'REPLY_FREE', free_reply: `Dạ thông tin chuyển khoản của ${shopName}:\\n${cfg.ThongTinChuyenKhoan || 'Liên hệ nhân viên'}\\nChuyển xong anh/chị gửi ảnh bill vào đây giúp em để shop xác nhận ngay ạ!` } }];\n}\n\nreturn [{ json: { ...ctx, rule_action: 'PASS_TO_AI', free_reply: '' } }];"
+      }
+    },
+    {
+      "id": "node-if-zero-cost-matched",
+      "name": "IF Zero-Cost Reply Matched",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        6060,
+        460
+      ],
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "cond-zcr-free",
+              "leftValue": "={{ $json.rule_action }}",
+              "rightValue": "REPLY_FREE",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "node-if-pass-to-ai",
+      "name": "IF Pass To AI (Not Silent Ignore)",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        6280,
+        560
+      ],
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "cond-pass-ai",
+              "leftValue": "={{ $json.rule_action }}",
+              "rightValue": "PASS_TO_AI",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "node-if-has-image",
+      "name": "IF Has Image Attachment",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        6940,
+        560
+      ],
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "cond-has-image",
+              "leftValue": "={{ $json.has_image }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "node-download-image",
+      "name": "Download Customer Image",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        7160,
+        420
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $json.first_image_url }}",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "file"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "node-gemini-vision-ocr",
+      "name": "Gemini 4 Flash Vision OCR Bill",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        7780,
+        560
+      ],
+      "credentials": {
+        "googlePalmApi": {
+          "id": "REPLACE_WITH_GEMINI_CRED_ID",
+          "name": "Google Gemini API"
+        }
+      },
+      "parameters": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googlePalmApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ contents: [{ parts: [{ text: 'Phân tích ảnh khách gửi: (1) Nếu là ảnh chuyển khoản/bill ngân hàng -> trích xuất chính xác Số tiền, Ngân hàng, Mã giao dịch, Thời gian, Nội dung CK. (2) Nếu là ảnh sản phẩm -> mô tả chi tiết mẫu mã, màu sắc, chữ trên ảnh để nhân viên tư vấn tra kho.' }, { inline_data: { mime_type: ($binary?.data || $('Download Customer Image').first().binary.data).mimeType || 'image/jpeg', data: ($binary?.data || $('Download Customer Image').first().binary.data).data } }] }] }) }}"
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "node-append-vision-text",
+      "name": "Append Vision Analysis To Message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        8000,
+        560
+      ],
+      "parameters": {
+        "jsCode": "const base = $('Evaluate Tenant Quota & BYOK').first().json;\nlet visionText = '';\nfor (const nodeName of [\n  'Gemini Vision OCR (BYOK Key)',\n  'LiteLLM Vision OCR (zalo-vision-ocr)',\n  'Gemini 4 Flash Vision OCR Bill',\n  'Gemini Vision OCR (Backup Key)'\n]) {\n  try {\n    const visionItem = $(nodeName).first()?.json;\n    const candidateText =\n      visionItem?.choices?.[0]?.message?.content ||\n      visionItem?.candidates?.[0]?.content?.parts?.[0]?.text ||\n      '';\n    if (candidateText) {\n      visionText = String(candidateText);\n      break;\n    }\n  } catch {\n    // Node not executed on this branch\n  }\n}\n\nconst finalPromptText = visionText\n  ? `${base.combined_text}\\n\\n[KẾT QUẢ PHÂN TÍCH ẢNH KHÁCH GỬI]:\\n${visionText}`\n  : base.combined_text;\n\nreturn [{\n  json: {\n    ...base,\n    final_user_message: finalPromptText\n  }\n}];"
+      }
+    },
+    {
+      "id": "node-ai-agent",
+      "name": "AI Sales Agent (Gemini 4 Flash)",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 1.7,
+      "position": [
+        8500,
+        680
+      ],
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ $('Append Vision Analysis To Message').first().json.final_user_message }}",
+        "options": {
+          "systemMessage": "={{ $('Append Vision Analysis To Message').first().json.system_prompt }}"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "node-gemini-llm",
+      "name": "LiteLLM Multi-Provider Chat Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1,
+      "position": [
+        8360,
+        920
+      ],
+      "credentials": {
+        "openAiApi": {
+          "id": "REPLACE_WITH_LITELLM_OPENAI_CRED_ID",
+          "name": "LiteLLM AI Gateway (OpenAI API)"
+        }
+      },
+      "parameters": {
+        "model": "={{ $('Append Vision Analysis To Message').first().json.tenant?.ai_model && $('Append Vision Analysis To Message').first().json.tenant.ai_model !== 'gemini-4-hydrogen' ? $('Append Vision Analysis To Message').first().json.tenant.ai_model : 'zalo-sales-agent' }}",
+        "options": {
+          "baseURL": "={{ $env.LITELLM_BASE_URL || 'http://litellm:4000/v1' }}"
+        }
+      }
+    },
+    {
+      "id": "node-postgres-memory",
+      "name": "Postgres Chat Memory",
+      "type": "@n8n/n8n-nodes-langchain.memoryPostgresChat",
+      "typeVersion": 1.3,
+      "position": [
+        8520,
+        920
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_POSTGRES_CRED_ID",
+          "name": "Zalo Platform Postgres"
+        }
+      },
+      "parameters": {
+        "sessionIdType": "customKey",
+        "sessionKey": "={{ $('Build Dynamic Vietnamese System Prompt').first().json.session_id }}",
+        "tableName": "n8n_chat_histories",
+        "contextWindowLength": 6
+      }
+    },
+    {
+      "id": "node-tool-search-products",
+      "name": "Tool: search_products",
+      "type": "@n8n/n8n-nodes-langchain.toolCode",
+      "typeVersion": 1.1,
+      "position": [
+        8660,
+        920
+      ],
+      "parameters": {
+        "name": "search_products",
+        "description": "Tra cứu giá bán, size, màu sắc, tồn kho và khuyến mãi sản phẩm từ tab sản phẩm (hỗ trợ sheet_mapping tùy chỉnh & tự chuẩn hóa giá 250k/250.000đ, bỏ qua ô lỗi #REF!).",
+        "jsCode": "// Nối sub-workflow Google Sheets Read theo tenant.sheet_mapping.tabs.products || 'SanPham'\nconst keyword = String(query || '').normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').replace(/[đĐ]/g, 'd').toLowerCase().trim();\nreturn JSON.stringify({\n  action: 'search_products',\n  keyword,\n  resilient_parsing: 'auto-map columns from tenant.sheet_mapping.productColumns, parse 250k/250.000đ -> VND, skip #REF!/#N/A rows'\n});"
+      }
+    },
+    {
+      "id": "node-tool-upsert-order",
+      "name": "Tool: upsert_order",
+      "type": "@n8n/n8n-nodes-langchain.toolCode",
+      "typeVersion": 1.1,
+      "position": [
+        8800,
+        920
+      ],
+      "parameters": {
+        "name": "upsert_order",
+        "description": "Lưu đơn hàng vào Postgres orders_backup và cập nhật Tab DonHang_CRM trên Google Sheets khi khách cung cấp đủ Tên, SĐT, Địa chỉ, Sản phẩm. Chuẩn hóa SĐT Việt Nam (+84 -> 0).",
+        "jsCode": "const data = typeof query === 'string' ? JSON.parse(query) : query;\nconst rawPhone = String(data.sdt || '').replace(/[^\\d+]/g, '');\nlet normalizedPhone = rawPhone.replace(/^\\+84/, '0').replace(/^84/, '0');\nif (!normalizedPhone.startsWith('0') && normalizedPhone.length === 9) normalizedPhone = '0' + normalizedPhone;\nreturn JSON.stringify({\n  status: 'MOI_CHOT',\n  ten_khach: data.ten_khach,\n  sdt: normalizedPhone,\n  dia_chi: data.dia_chi,\n  san_pham_va_so_luong: data.san_pham_va_so_luong,\n  tong_tien: Number(data.tong_tien || 0),\n  ghi_chu: data.ghi_chu || ''\n});"
+      }
+    },
+    {
+      "id": "node-tool-escalate",
+      "name": "Tool: escalate_to_human",
+      "type": "@n8n/n8n-nodes-langchain.toolCode",
+      "typeVersion": 1.1,
+      "position": [
+        8940,
+        920
+      ],
+      "parameters": {
+        "name": "escalate_to_human",
+        "description": "Chuyển cuộc hội thoại cho nhân viên/chủ shop khi có bill chuyển khoản, khiếu nại, hỏi mua sỉ hoặc yêu cầu gặp người thật. Tự đặt pause_bot 60 phút và báo Telegram chủ shop.",
+        "jsCode": "return JSON.stringify({ escalated: true, pause_minutes: 60, detail: query });"
+      }
+    },
+    {
+      "id": "node-prepare-outbound-reply",
+      "name": "Prepare Outbound Reply",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        9980,
+        560
+      ],
+      "parameters": {
+        "jsCode": "const ctx = $('Merge Debounced Text & Attachments').first().json;\nconst incoming = $input.first().json || {};\nlet replyText = String(incoming.free_reply || incoming.reply_text || incoming.output || '').trim();\n\nif (!replyText) {\n  try {\n    replyText = String($('Check 80% Quota Threshold').first()?.json?.reply_text || '').trim();\n  } catch {\n    // 80% branch not executed\n  }\n}\n\nconst replySource = incoming.free_reply\n  ? 'zero_cost_rule'\n  : (incoming.reply_source || 'ai_agent');\n\nreturn [{\n  json: {\n    ...ctx,\n    reply_text: replyText || 'Dạ em đã tiếp nhận thông tin của anh/chị rồi ạ!',\n    reply_source: replySource\n  }\n}];"
+      }
+    },
+    {
+      "id": "node-redis-mark-botsent",
+      "name": "Redis Set bot_sent (TTL 10s)",
+      "type": "n8n-nodes-base.redis",
+      "typeVersion": 1,
+      "position": [
+        10200,
+        560
+      ],
+      "credentials": {
+        "redis": {
+          "id": "REPLACE_WITH_REDIS_CRED_ID",
+          "name": "Zalo Platform Redis"
+        }
+      },
+      "parameters": {
+        "operation": "set",
+        "key": "=bot_sent:{{ $('Prepare Outbound Reply').first().json.event.external_id }}:{{ $('Prepare Outbound Reply').first().json.event.user_id }}",
+        "value": "1",
+        "expire": true,
+        "ttl": 10
+      }
+    },
+    {
+      "id": "node-if-channel-oa",
+      "name": "IF Channel == zalo_oa",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        10420,
+        560
+      ],
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "cond-channel-oa",
+              "leftValue": "={{ $('Prepare Outbound Reply').first().json.tenant.channel_type }}",
+              "rightValue": "zalo_oa",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "node-send-zalo-oa",
+      "name": "Send Zalo OA OpenAPI v3",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        10660,
+        460
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://openapi.zalo.me/v3.0/oa/message/cs",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "access_token",
+              "value": "={{ $('Prepare Outbound Reply').first().json.tenant.access_token }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ recipient: { user_id: $('Prepare Outbound Reply').first().json.event.user_id }, message: { text: $('Prepare Outbound Reply').first().json.reply_text } }) }}"
+      }
+    },
+    {
+      "id": "node-send-zalo-personal",
+      "name": "Send Zalo Personal Gateway",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        10660,
+        660
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=http://zalo-personal-gateway:3000/api/sessions/{{ $('Prepare Outbound Reply').first().json.event.external_id }}/send",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-api-key",
+              "value": "={{ $env.ZALO_GW_API_KEY }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ threadId: $('Prepare Outbound Reply').first().json.event.user_id, text: $('Prepare Outbound Reply').first().json.reply_text, type: 'user', isBroadcast: false }) }}"
+      }
+    },
+    {
+      "id": "node-if-zalo-silent-error",
+      "name": "IF Zalo Silent Error (error !== 0)",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        10920,
+        560
+      ],
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "cond-err-nonzero",
+              "leftValue": "={{ Number($json.error ?? 0) }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "notEquals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "node-log-zalo-error",
+      "name": "Postgres Log Zalo API Error",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        11160,
+        480
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_POSTGRES_CRED_ID",
+          "name": "Zalo Platform Postgres"
+        }
+      },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO public.system_error_logs (tenant_id, error_source, error_code, error_message, payload) VALUES ($1, 'ZALO_SEND', $2, $3, $4::jsonb);",
+        "options": {
+          "queryReplacement": "={{ [$('Prepare Outbound Reply').first().json.tenant.id, String($json.error), String($json.message || 'Zalo API silent error'), JSON.stringify($json)] }}"
+        }
+      }
+    },
+    {
+      "id": "node-telegram-error-alert",
+      "name": "Telegram Alert Admin & Owner",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        11380,
+        480
+      ],
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_WITH_TELEGRAM_CRED_ID",
+          "name": "Zalo Platform Telegram Bot"
+        }
+      },
+      "parameters": {
+        "chatId": "={{ $env.ADMIN_TELEGRAM_CHAT_ID || $('Prepare Outbound Reply').first().json.tenant.owner_telegram_chat_id }}",
+        "text": "=🚨 CẢNH BÁO LỖI NGẦM ZALO API\n• Shop: {{ $('Prepare Outbound Reply').first().json.tenant.shop_name }}\n• Kênh: {{ $('Prepare Outbound Reply').first().json.tenant.channel_type }}\n• Mã lỗi Zalo: {{ $('IF Zalo Silent Error (error !== 0)').first().json.error }}\n• Chi tiết: {{ $('IF Zalo Silent Error (error !== 0)').first().json.message }}\n• User ID: {{ $('Prepare Outbound Reply').first().json.event.user_id }}"
+      }
+    },
+    {
+      "id": "node-eval-quota",
+      "name": "Evaluate Tenant Quota & BYOK",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        6500,
+        560
+      ],
+      "parameters": {
+        "jsCode": "const ctx = $input.first().json;\nconst tenant = ctx.tenant || {};\nconst customKey = String(tenant.custom_gemini_api_key || '').trim();\nconst isByok = customKey.length > 0;\nconst quota = Number(tenant.monthly_ai_quota ?? 2000);\nconst topup = Number(tenant.topup_credits ?? 0);\nconst used = Number(tenant.monthly_ai_used ?? 0);\nconst total = quota + topup;\nconst remaining = total - used;\nconst quotaAllowed = isByok || remaining > 0;\nconst needAlert100 = !isByok && remaining <= 0 && !Boolean(tenant.quota_alert_100_sent);\nconst fallbackReply = 'Dạ shop đã nhận tin nhắn, nhân viên sẽ phản hồi anh/chị trong ít phút ạ!';\n\nreturn [{\n  json: {\n    ...ctx,\n    is_byok: isByok,\n    custom_gemini_api_key: customKey,\n    quota_total: total,\n    quota_remaining: remaining,\n    quota_allowed: quotaAllowed,\n    need_alert_100: needAlert100,\n    fallback_reply: fallbackReply\n  }\n}];"
+      }
+    },
+    {
+      "id": "node-if-quota-allowed",
+      "name": "IF Quota Allowed (BYOK or Remaining > 0)",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        6720,
+        560
+      ],
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "cond-quota-allowed",
+              "leftValue": "={{ $json.quota_allowed }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "node-if-quota-alert-100",
+      "name": "IF Need 100% Quota Alert",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        6720,
+        920
+      ],
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "cond-alert-100",
+              "leftValue": "={{ $json.need_alert_100 }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "node-pg-mark-quota-100",
+      "name": "Postgres Mark Quota 100% Alert Sent",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        6940,
+        840
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_POSTGRES_CRED_ID",
+          "name": "Zalo Platform Postgres"
+        }
+      },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE public.tenants SET quota_alert_100_sent = TRUE WHERE id = $1;",
+        "options": {
+          "queryReplacement": "={{ [$('Evaluate Tenant Quota & BYOK').first().json.tenant.id] }}"
+        }
+      }
+    },
+    {
+      "id": "node-telegram-quota-100-owner",
+      "name": "Telegram Alert Owner 100% Quota",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        7160,
+        840
+      ],
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_WITH_TELEGRAM_CRED_ID",
+          "name": "Zalo Platform Telegram Bot"
+        }
+      },
+      "parameters": {
+        "chatId": "={{ $('Evaluate Tenant Quota & BYOK').first().json.tenant.owner_telegram_chat_id || $env.ADMIN_TELEGRAM_CHAT_ID }}",
+        "text": "=⛔ HẾT QUOTA AI THÁNG (100%)\n• Shop: {{ $('Evaluate Tenant Quota & BYOK').first().json.tenant.shop_name }}\n• Đã dùng: {{ $('Evaluate Tenant Quota & BYOK').first().json.tenant.monthly_ai_used }} / {{ $('Evaluate Tenant Quota & BYOK').first().json.quota_total }} lượt\n• Vui lòng nạp thêm gói (+1,000 tin) hoặc gắn khóa Gemini BYOK riêng để Bot hoạt động lại ngay."
+      }
+    },
+    {
+      "id": "node-telegram-quota-100-admin",
+      "name": "Telegram Alert Admin 100% Quota",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        7380,
+        840
+      ],
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_WITH_TELEGRAM_CRED_ID",
+          "name": "Zalo Platform Telegram Bot"
+        }
+      },
+      "parameters": {
+        "chatId": "={{ $env.ADMIN_TELEGRAM_CHAT_ID }}",
+        "text": "=📢 ADMIN ALERT: SHOP HẾT 100% QUOTA AI\n• Shop: {{ $('Evaluate Tenant Quota & BYOK').first().json.tenant.shop_name }} (ID #{{ $('Evaluate Tenant Quota & BYOK').first().json.tenant.id }})\n• Gói: {{ $('Evaluate Tenant Quota & BYOK').first().json.tenant.plan_name || 'BASIC_2000' }}\n• Gợi ý: Mở NocoDB tăng topup_credits (+1000) hoặc nhập custom_gemini_api_key (BYOK)."
+      }
+    },
+    {
+      "id": "node-format-quota-fallback",
+      "name": "Prepare Quota Exhausted Reply",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        7600,
+        940
+      ],
+      "parameters": {
+        "jsCode": "const q = $('Evaluate Tenant Quota & BYOK').first().json;\nreturn [{ json: { reply_text: q.fallback_reply, reply_source: 'quota_exhausted' } }];"
+      }
+    },
+    {
+      "id": "node-if-vision-byok",
+      "name": "IF Vision Uses BYOK Key",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        7360,
+        420
+      ],
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "cond-vision-byok",
+              "leftValue": "={{ String($('Evaluate Tenant Quota & BYOK').first().json.custom_gemini_api_key || '').trim() }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "node-gemini-vision-byok",
+      "name": "Gemini Vision OCR (BYOK Key)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        7580,
+        280
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-goog-api-key",
+              "value": "={{ $('Evaluate Tenant Quota & BYOK').first().json.custom_gemini_api_key }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ contents: [{ parts: [{ text: 'Phân tích ảnh khách gửi: (1) Nếu là ảnh chuyển khoản/bill ngân hàng -> trích xuất chính xác Số tiền, Ngân hàng, Mã giao dịch, Thời gian, Nội dung CK. (2) Nếu là ảnh sản phẩm -> mô tả chi tiết mẫu mã, màu sắc, chữ trên ảnh để nhân viên tư vấn tra kho.' }, { inline_data: { mime_type: ($binary?.data || $('Download Customer Image').first().binary.data).mimeType || 'image/jpeg', data: ($binary?.data || $('Download Customer Image').first().binary.data).data } }] }] }) }}"
+      }
+    },
+    {
+      "id": "node-if-vision-litellm",
+      "name": "IF LiteLLM Vision Enabled",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        7580,
+        460
+      ],
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "cond-vision-litellm",
+              "leftValue": "={{ String($('Evaluate Tenant Quota & BYOK').first().json.tenant?.ai_gateway_virtual_key || $env.LITELLM_MASTER_KEY || '').trim() }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "node-litellm-vision-ocr",
+      "name": "LiteLLM Vision OCR (zalo-vision-ocr)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        7780,
+        380
+      ],
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.LITELLM_BASE_URL || 'http://litellm:4000/v1').replace(/\\/$/, '') + '/chat/completions' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ String($('Evaluate Tenant Quota & BYOK').first().json.tenant?.ai_gateway_virtual_key || '').trim() || $env.LITELLM_MASTER_KEY }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: 'zalo-vision-ocr', messages: [{ role: 'user', content: [{ type: 'text', text: 'Phân tích ảnh khách gửi: (1) Nếu là ảnh chuyển khoản/bill ngân hàng -> trích xuất chính xác Số tiền, Ngân hàng, Mã giao dịch, Thời gian, Nội dung CK. (2) Nếu là ảnh sản phẩm -> mô tả chi tiết mẫu mã, màu sắc, chữ trên ảnh để nhân viên tư vấn tra kho.' }, { type: 'image_url', image_url: { url: 'data:' + (($binary?.data || $('Download Customer Image').first().binary.data).mimeType || 'image/jpeg') + ';base64,' + ($binary?.data || $('Download Customer Image').first().binary.data).data } }] }] }) }}"
+      }
+    },
+    {
+      "id": "node-gemini-vision-backup",
+      "name": "Gemini Vision OCR (Backup Key)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        7980,
+        680
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-goog-api-key",
+              "value": "={{ $env.GEMINI_API_KEY_BACKUP || $env.GEMINI_API_KEY }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ contents: [{ parts: [{ text: 'Phân tích ảnh khách gửi: (1) Nếu là ảnh chuyển khoản/bill ngân hàng -> trích xuất chính xác Số tiền, Ngân hàng, Mã giao dịch, Thời gian, Nội dung CK. (2) Nếu là ảnh sản phẩm -> mô tả chi tiết mẫu mã, màu sắc, chữ trên ảnh để nhân viên tư vấn tra kho.' }, { inline_data: { mime_type: ($binary?.data || $('Download Customer Image').first().binary.data).mimeType || 'image/jpeg', data: ($binary?.data || $('Download Customer Image').first().binary.data).data } }] }] }) }}"
+      }
+    },
+    {
+      "id": "node-if-byok",
+      "name": "IF Tenant Uses BYOK Key",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        8180,
+        560
+      ],
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "cond-is-byok",
+              "leftValue": "={{ $json.is_byok }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "node-gemini-byok-http",
+      "name": "Gemini BYOK Agent (Custom Key)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        8400,
+        340
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-goog-api-key",
+              "value": "={{ $('Append Vision Analysis To Message').first().json.custom_gemini_api_key }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ systemInstruction: { parts: [{ text: $('Append Vision Analysis To Message').first().json.system_prompt }] }, contents: [{ role: 'user', parts: [{ text: $('Append Vision Analysis To Message').first().json.final_user_message }] }], generationConfig: { thinkingConfig: { thinkingLevel: 'LOW' } } }) }}"
+      }
+    },
+    {
+      "id": "node-extract-byok-reply",
+      "name": "Extract BYOK Reply",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        8620,
+        340
+      ],
+      "parameters": {
+        "jsCode": "const text = $input.first().json?.candidates?.[0]?.content?.parts?.[0]?.text || 'Dạ em đã tiếp nhận thông tin của anh/chị rồi ạ!';\nreturn [{ json: { reply_text: String(text).trim(), reply_source: 'byok_gemini' } }];"
+      }
+    },
+    {
+      "id": "node-if-litellm-virtual-key",
+      "name": "IF Tenant Uses LiteLLM Virtual Key",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        8320,
+        620
+      ],
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "cond-litellm-vkey",
+              "leftValue": "={{ String($('Append Vision Analysis To Message').first().json.tenant?.ai_gateway_virtual_key || '').trim() }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "node-litellm-virtual-agent",
+      "name": "LiteLLM Virtual Key Agent",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        8520,
+        500
+      ],
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.LITELLM_BASE_URL || 'http://litellm:4000/v1').replace(/\\/$/, '') + '/chat/completions' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ String($('Append Vision Analysis To Message').first().json.tenant.ai_gateway_virtual_key).trim() }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: ($('Append Vision Analysis To Message').first().json.tenant?.ai_model && $('Append Vision Analysis To Message').first().json.tenant.ai_model !== 'gemini-4-hydrogen') ? $('Append Vision Analysis To Message').first().json.tenant.ai_model : 'zalo-sales-agent', messages: [{ role: 'system', content: $('Append Vision Analysis To Message').first().json.system_prompt }, { role: 'user', content: $('Append Vision Analysis To Message').first().json.final_user_message }] }) }}"
+      }
+    },
+    {
+      "id": "node-extract-litellm-vkey-reply",
+      "name": "Extract LiteLLM Virtual Key Reply",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        8740,
+        500
+      ],
+      "parameters": {
+        "jsCode": "const text = $input.first().json?.choices?.[0]?.message?.content || 'Dạ em đã tiếp nhận thông tin của anh/chị rồi ạ!';\nreturn [{ json: { output: String(text).trim(), reply_source: 'litellm_virtual_key' } }];"
+      }
+    },
+    {
+      "id": "node-if-has-backup-key",
+      "name": "IF Has Backup Gemini Key",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        8720,
+        820
+      ],
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "cond-backup-key",
+              "leftValue": "={{ String($env.GEMINI_API_KEY_BACKUP || \"\").trim() }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "node-gemini-backup-http",
+      "name": "Gemini Backup Failover (429/503)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        8940,
+        820
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-goog-api-key",
+              "value": "={{ $env.GEMINI_API_KEY_BACKUP }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ systemInstruction: { parts: [{ text: $('Append Vision Analysis To Message').first().json.system_prompt }] }, contents: [{ role: 'user', parts: [{ text: $('Append Vision Analysis To Message').first().json.final_user_message }] }] }) }}"
+      }
+    },
+    {
+      "id": "node-extract-backup-reply",
+      "name": "Extract Backup Reply",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        9160,
+        820
+      ],
+      "parameters": {
+        "jsCode": "const text = $input.first().json?.candidates?.[0]?.content?.parts?.[0]?.text || 'Dạ em đã tiếp nhận thông tin của anh/chị rồi ạ!';\nreturn [{ json: { output: String(text).trim(), reply_source: 'gemini_backup_failover' } }];"
+      }
+    },
+    {
+      "id": "node-pg-inc-quota",
+      "name": "Postgres Increment Monthly AI Used",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        8960,
+        620
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_POSTGRES_CRED_ID",
+          "name": "Zalo Platform Postgres"
+        }
+      },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE public.tenants SET monthly_ai_used = monthly_ai_used + 1 WHERE id = $1 RETURNING id, shop_name, monthly_ai_used, monthly_ai_quota, topup_credits, quota_alert_80_sent, owner_telegram_chat_id;",
+        "options": {
+          "queryReplacement": "={{ [$('Evaluate Tenant Quota & BYOK').first().json.tenant.id] }}"
+        }
+      }
+    },
+    {
+      "id": "node-check-quota-80",
+      "name": "Check 80% Quota Threshold",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        9180,
+        620
+      ],
+      "parameters": {
+        "jsCode": "const row = $input.first().json || {};\nconst total = Number(row.monthly_ai_quota ?? 2000) + Number(row.topup_credits ?? 0);\nconst used = Number(row.monthly_ai_used ?? 0);\nconst pct = total > 0 ? Math.round((used / total) * 100) : 100;\nconst needAlert80 = pct >= 80 && !Boolean(row.quota_alert_80_sent);\n\nlet aiOutput = '';\nlet replySource = 'ai_agent';\nfor (const nodeName of ['Extract LiteLLM Virtual Key Reply', 'AI Sales Agent (Gemini 4 Flash)', 'Extract Backup Reply']) {\n  try {\n    const item = $(nodeName).first()?.json;\n    if (item?.output) {\n      aiOutput = String(item.output);\n      if (item.reply_source) replySource = item.reply_source;\n      break;\n    }\n  } catch {\n    // Branch not executed\n  }\n}\n\nreturn [{\n  json: {\n    ...row,\n    total_limit: total,\n    usage_pct: pct,\n    need_alert_80: needAlert80,\n    reply_text: aiOutput || 'Dạ em đã tiếp nhận thông tin của anh/chị rồi ạ!',\n    reply_source: replySource\n  }\n}];"
+      }
+    },
+    {
+      "id": "node-if-quota-alert-80",
+      "name": "IF Need 80% Quota Alert",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        9400,
+        620
+      ],
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "cond-alert-80",
+              "leftValue": "={{ $json.need_alert_80 }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "node-pg-mark-quota-80",
+      "name": "Postgres Mark Quota 80% Alert Sent",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        9620,
+        480
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_WITH_POSTGRES_CRED_ID",
+          "name": "Zalo Platform Postgres"
+        }
+      },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE public.tenants SET quota_alert_80_sent = TRUE WHERE id = $1;",
+        "options": {
+          "queryReplacement": "={{ [$('Check 80% Quota Threshold').first().json.id] }}"
+        }
+      }
+    },
+    {
+      "id": "node-telegram-quota-80",
+      "name": "Telegram Alert 80% Quota Warning",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        9820,
+        480
+      ],
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_WITH_TELEGRAM_CRED_ID",
+          "name": "Zalo Platform Telegram Bot"
+        }
+      },
+      "parameters": {
+        "chatId": "={{ $('Check 80% Quota Threshold').first().json.owner_telegram_chat_id || $env.ADMIN_TELEGRAM_CHAT_ID }}",
+        "text": "=⚠️ CẢNH BÁO ĐẠT {{ $('Check 80% Quota Threshold').first().json.usage_pct }}% QUOTA AI THÁNG\n• Shop: {{ $('Check 80% Quota Threshold').first().json.shop_name }}\n• Đã dùng: {{ $('Check 80% Quota Threshold').first().json.monthly_ai_used }} / {{ $('Check 80% Quota Threshold').first().json.total_limit }} lượt\n• Shop nên cân nhắc mua thêm gói top-up (+1,000 tin) để không gián đoạn chốt đơn cuối tháng."
+      }
+    }
+  ],
+  "connections": {
+    "Webhook Zalo Inbound": {
+      "main": [
+        [
+          {
+            "node": "Normalize Zalo OA & Personal",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Zalo OA & Personal": {
+      "main": [
+        [
+          {
+            "node": "Postgres Load Tenant",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Postgres Load Tenant": {
+      "main": [
+        [
+          {
+            "node": "Verify Tenant & X-ZEvent-Signature",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Tenant & X-ZEvent-Signature": {
+      "main": [
+        [
+          {
+            "node": "IF Signature & Tenant Valid",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF Signature & Tenant Valid": {
+      "main": [
+        [
+          {
+            "node": "Redis Check Dedup msg_id",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Invalid Signature",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Redis Check Dedup msg_id": {
+      "main": [
+        [
+          {
+            "node": "IF Not Duplicate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF Not Duplicate": {
+      "main": [
+        [
+          {
+            "node": "Redis Set Dedup TTL 600s",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Redis Set Dedup TTL 600s": {
+      "main": [
+        [
+          {
+            "node": "IF Shop Owner Sent (is_self)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF Shop Owner Sent (is_self)": {
+      "main": [
+        [
+          {
+            "node": "Redis Check bot_sent Echo",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Redis Check pause_bot",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Redis Check bot_sent Echo": {
+      "main": [
+        [
+          {
+            "node": "IF Real Owner (Not Bot Echo)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF Real Owner (Not Bot Echo)": {
+      "main": [
+        [
+          {
+            "node": "IF Owner Typed .batbot",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "IF Owner Typed .batbot": {
+      "main": [
+        [
+          {
+            "node": "Redis Delete pause_bot",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Redis Set pause_bot (Handover)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Redis Check pause_bot": {
+      "main": [
+        [
+          {
+            "node": "IF Bot Not Paused",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF Bot Not Paused": {
+      "main": [
+        [
+          {
+            "node": "Redis Push Debounce Queue",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Redis Push Debounce Queue": {
+      "main": [
+        [
+          {
+            "node": "Redis Set last_ts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Redis Set last_ts": {
+      "main": [
+        [
+          {
+            "node": "Wait Debounce Window (3s)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait Debounce Window (3s)": {
+      "main": [
+        [
+          {
+            "node": "Redis Get Latest last_ts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Redis Get Latest last_ts": {
+      "main": [
+        [
+          {
+            "node": "IF Latest Message In Burst",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF Latest Message In Burst": {
+      "main": [
+        [
+          {
+            "node": "Redis Read Queue Batch",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Redis Read Queue Batch": {
+      "main": [
+        [
+          {
+            "node": "Redis Clear Queue",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Redis Clear Queue": {
+      "main": [
+        [
+          {
+            "node": "Merge Debounced Text & Attachments",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge Debounced Text & Attachments": {
+      "main": [
+        [
+          {
+            "node": "Redis Get Sheets Cache (5m)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Redis Get Sheets Cache (5m)": {
+      "main": [
+        [
+          {
+            "node": "IF Sheets Cache Hit",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF Sheets Cache Hit": {
+      "main": [
+        [
+          {
+            "node": "Build Dynamic Vietnamese System Prompt",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Google Sheets Read CauHinh",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Google Sheets Read CauHinh": {
+      "main": [
+        [
+          {
+            "node": "Google Sheets Read KichBan_FAQ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Google Sheets Read KichBan_FAQ": {
+      "main": [
+        [
+          {
+            "node": "Pack Sheets Cache Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pack Sheets Cache Payload": {
+      "main": [
+        [
+          {
+            "node": "Redis Set Sheets Cache (300s)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Redis Set Sheets Cache (300s)": {
+      "main": [
+        [
+          {
+            "node": "Build Dynamic Vietnamese System Prompt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Dynamic Vietnamese System Prompt": {
+      "main": [
+        [
+          {
+            "node": "IF TrangThaiBot == ON",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF TrangThaiBot == ON": {
+      "main": [
+        [
+          {
+            "node": "Zero-Cost Rule Filter (0đ)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Zero-Cost Rule Filter (0đ)": {
+      "main": [
+        [
+          {
+            "node": "IF Zero-Cost Reply Matched",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF Zero-Cost Reply Matched": {
+      "main": [
+        [
+          {
+            "node": "Prepare Outbound Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "IF Pass To AI (Not Silent Ignore)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF Pass To AI (Not Silent Ignore)": {
+      "main": [
+        [
+          {
+            "node": "Evaluate Tenant Quota & BYOK",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "IF Has Image Attachment": {
+      "main": [
+        [
+          {
+            "node": "Download Customer Image",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Append Vision Analysis To Message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Download Customer Image": {
+      "main": [
+        [
+          {
+            "node": "IF Vision Uses BYOK Key",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini 4 Flash Vision OCR Bill": {
+      "main": [
+        [
+          {
+            "node": "Append Vision Analysis To Message",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Gemini Vision OCR (Backup Key)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Append Vision Analysis To Message": {
+      "main": [
+        [
+          {
+            "node": "IF Tenant Uses BYOK Key",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Postgres Chat Memory": {
+      "ai_memory": [
+        [
+          {
+            "node": "AI Sales Agent (Gemini 4 Flash)",
+            "type": "ai_memory",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Tool: search_products": {
+      "ai_tool": [
+        [
+          {
+            "node": "AI Sales Agent (Gemini 4 Flash)",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Tool: upsert_order": {
+      "ai_tool": [
+        [
+          {
+            "node": "AI Sales Agent (Gemini 4 Flash)",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Tool: escalate_to_human": {
+      "ai_tool": [
+        [
+          {
+            "node": "AI Sales Agent (Gemini 4 Flash)",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Sales Agent (Gemini 4 Flash)": {
+      "main": [
+        [
+          {
+            "node": "Postgres Increment Monthly AI Used",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "IF Has Backup Gemini Key",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Outbound Reply": {
+      "main": [
+        [
+          {
+            "node": "Redis Set bot_sent (TTL 10s)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Redis Set bot_sent (TTL 10s)": {
+      "main": [
+        [
+          {
+            "node": "IF Channel == zalo_oa",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF Channel == zalo_oa": {
+      "main": [
+        [
+          {
+            "node": "Send Zalo OA OpenAPI v3",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send Zalo Personal Gateway",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Zalo OA OpenAPI v3": {
+      "main": [
+        [
+          {
+            "node": "IF Zalo Silent Error (error !== 0)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Zalo Personal Gateway": {
+      "main": [
+        [
+          {
+            "node": "IF Zalo Silent Error (error !== 0)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF Zalo Silent Error (error !== 0)": {
+      "main": [
+        [
+          {
+            "node": "Postgres Log Zalo API Error",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Postgres Log Zalo API Error": {
+      "main": [
+        [
+          {
+            "node": "Telegram Alert Admin & Owner",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Evaluate Tenant Quota & BYOK": {
+      "main": [
+        [
+          {
+            "node": "IF Quota Allowed (BYOK or Remaining > 0)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF Quota Allowed (BYOK or Remaining > 0)": {
+      "main": [
+        [
+          {
+            "node": "IF Has Image Attachment",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "IF Need 100% Quota Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF Need 100% Quota Alert": {
+      "main": [
+        [
+          {
+            "node": "Postgres Mark Quota 100% Alert Sent",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Prepare Quota Exhausted Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Postgres Mark Quota 100% Alert Sent": {
+      "main": [
+        [
+          {
+            "node": "Telegram Alert Owner 100% Quota",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Telegram Alert Owner 100% Quota": {
+      "main": [
+        [
+          {
+            "node": "Telegram Alert Admin 100% Quota",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Telegram Alert Admin 100% Quota": {
+      "main": [
+        [
+          {
+            "node": "Prepare Quota Exhausted Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Quota Exhausted Reply": {
+      "main": [
+        [
+          {
+            "node": "Prepare Outbound Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF Vision Uses BYOK Key": {
+      "main": [
+        [
+          {
+            "node": "Gemini Vision OCR (BYOK Key)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "IF LiteLLM Vision Enabled",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini Vision OCR (BYOK Key)": {
+      "main": [
+        [
+          {
+            "node": "Append Vision Analysis To Message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF LiteLLM Vision Enabled": {
+      "main": [
+        [
+          {
+            "node": "LiteLLM Vision OCR (zalo-vision-ocr)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Gemini 4 Flash Vision OCR Bill",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "LiteLLM Vision OCR (zalo-vision-ocr)": {
+      "main": [
+        [
+          {
+            "node": "Append Vision Analysis To Message",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Gemini 4 Flash Vision OCR Bill",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini Vision OCR (Backup Key)": {
+      "main": [
+        [
+          {
+            "node": "Append Vision Analysis To Message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF Tenant Uses BYOK Key": {
+      "main": [
+        [
+          {
+            "node": "Gemini BYOK Agent (Custom Key)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "IF Tenant Uses LiteLLM Virtual Key",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini BYOK Agent (Custom Key)": {
+      "main": [
+        [
+          {
+            "node": "Extract BYOK Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract BYOK Reply": {
+      "main": [
+        [
+          {
+            "node": "Prepare Outbound Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF Tenant Uses LiteLLM Virtual Key": {
+      "main": [
+        [
+          {
+            "node": "LiteLLM Virtual Key Agent",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "AI Sales Agent (Gemini 4 Flash)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "LiteLLM Virtual Key Agent": {
+      "main": [
+        [
+          {
+            "node": "Extract LiteLLM Virtual Key Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "AI Sales Agent (Gemini 4 Flash)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract LiteLLM Virtual Key Reply": {
+      "main": [
+        [
+          {
+            "node": "Postgres Increment Monthly AI Used",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "LiteLLM Multi-Provider Chat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "AI Sales Agent (Gemini 4 Flash)",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF Has Backup Gemini Key": {
+      "main": [
+        [
+          {
+            "node": "Gemini Backup Failover (429/503)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Gemini Backup Failover (429/503)": {
+      "main": [
+        [
+          {
+            "node": "Extract Backup Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Backup Reply": {
+      "main": [
+        [
+          {
+            "node": "Postgres Increment Monthly AI Used",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Postgres Increment Monthly AI Used": {
+      "main": [
+        [
+          {
+            "node": "Check 80% Quota Threshold",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check 80% Quota Threshold": {
+      "main": [
+        [
+          {
+            "node": "IF Need 80% Quota Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF Need 80% Quota Alert": {
+      "main": [
+        [
+          {
+            "node": "Postgres Mark Quota 80% Alert Sent",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Prepare Outbound Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Postgres Mark Quota 80% Alert Sent": {
+      "main": [
+        [
+          {
+            "node": "Telegram Alert 80% Quota Warning",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Telegram Alert 80% Quota Warning": {
+      "main": [
+        [
+          {
+            "node": "Prepare Outbound Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Ho_Chi_Minh",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": [
+    {
+      "name": "zalo-ai-platform"
+    }
+  ]
+}
