@@ -1,66 +1,130 @@
-# ZaloFlow Ops — Nền tảng Kiểm thử & Triển khai Zalo AI Mini-CRM
+# ZaloFlow Ops — Multi-Tenant Zalo AI Sales & Mini-CRM Platform
 
-**ZaloFlow Ops** là giao diện vận hành và phòng giả lập trực tiếp cho bộ giải pháp **Zalo AI Automation & Multi-Tenant Mini-CRM** (hỗ trợ cả **Zalo OA OpenAPI v3** và **Zalo Cá nhân `zca-js`**).
-
-Ứng dụng gồm 2 phần gắn liền nhau:
-1. **Giao diện Web ZaloFlow Ops (`src/` + `server.ts`):** Cho phép kiểm thử trực tiếp toàn bộ luồng 10 Node của n8n với Gemini AI thật (tư vấn sản phẩm, OCR ảnh bill chuyển khoản, chốt đơn chuẩn hóa SĐT), quản lý đa shop, chỉnh sửa Google Sheets CRM 4 tab và tùy biến `.env` rồi đóng gói `.zip`.
-2. **Gói mã nguồn triển khai Production (`zalo-ai-crm-platform/`):** Toàn bộ 17 tệp hạ tầng Docker Compose (VPS + Cloudflare Tunnel), Caddy SSL, PostgreSQL schema, Redis, Microservice `zca-js`, 3 Workflow n8n (`.json`), Prompt tiếng Việt và tài liệu triển khai đầy đủ.
+**ZaloFlow Ops** là ứng dụng Web Console quản trị và đóng gói hạ tầng cho nền tảng **tự động hóa chăm sóc khách hàng, tư vấn bán hàng & chốt đơn qua Zalo** theo kiến trúc Multi-Tenant (hỗ trợ đồng thời **Zalo Official Account OpenAPI v3** và **Zalo Cá nhân** qua `zca-js`).
 
 ---
 
-## 1. Cài đặt & chạy giao diện Web ZaloFlow Ops (Local)
+## Tính năng chính
+
+### Web Console (`src/` + `server.ts`)
+- **Quản trị Multi-Tenant & Token Vault:** Quản lý danh sách cửa hàng (`public.tenants`), theo dõi hạn mức Quota AI hàng tháng, nạp gói Top-up (`+1k`), gán BYOK Gemini key / LiteLLM Virtual Key, gia hạn OAuth token dưới Redis Lock và quản lý phiên QR `zca-js`.
+- **Google Sheets Mini-CRM 4 Tab:** Xem, tìm kiếm, chỉnh sửa trực tiếp dữ liệu `CauHinh`, `SanPham`, `KichBan_FAQ`, `DonHang_CRM`, hỗ trợ xuất nhanh định dạng TSV để dán vào Google Sheets và tùy biến mapping tab/cột (`sheet_mapping`).
+- **Trợ lý AI & OCR giả lập trực tiếp:** Chạy thử hội thoại với `@google/genai` (gọi tool tra cứu sản phẩm `search_products`, chốt đơn `upsert_order` tự chuẩn hóa SĐT `+84 -> 0`, chuyển nhân viên `escalate_to_human`), OCR ảnh bill chuyển khoản, gom tin nhắn liên tiếp `3s` (debounce) và bộ lọc 0 đồng (`Pre-AI / Zero-Cost Rule`).
+- **Tùy biến `.env` & Đóng gói `.zip` tự động:** Duyệt toàn bộ mã nguồn hạ tầng, điền sẵn domain/khóa bảo mật ngẫu nhiên và tải gói `zalo-ai-crm-platform.zip` hoàn chỉnh chỉ với một lần bấm.
+- **Giao diện Sáng / Tối (Dark / Light Mode):** Tối ưu hiển thị responsive cho desktop và mobile.
+
+### Gói triển khai Self-Hosted (`zalo-ai-crm-platform/`)
+- **7 dịch vụ Docker Compose:** `caddy` (HTTPS tự động), `n8n` (4 workflow JSON), `litellm` (AI Gateway xoay vòng key, `latency-based-routing`, Redis cache 5 phút), `postgres` (PostgreSQL 16), `redis` (Redis 7), `nocodb`, và `zalo-personal-gateway` (`zca-js`).
+- **Tối ưu chi phí & chịu lỗi:** Cache Google Sheets 5 phút (`sheets_ctx`), bộ lọc câu chào/giờ mở cửa/STK không tốn AI token, cảnh báo Telegram ở mốc 80%/100% quota, và đọc Google Sheets chống sập khi gặp ô lỗi `#REF!`/`#N/A`.
+
+---
+
+## Công nghệ sử dụng
+
+| Thành phần | Công nghệ |
+| --- | --- |
+| **Frontend Web App** | React 19, TypeScript, Vite 8, Tailwind CSS v4, Lucide Icons, Motion |
+| **Backend Server** | Node.js, Express, `@google/genai`, JSZip |
+| **AI & Automation Stack** | n8n (4 workflows), LiteLLM Proxy, Google Gemini Flash |
+| **Database & Cache** | PostgreSQL 16, Redis 7, NocoDB, Google Sheets API v4 |
+| **Zalo Channels & Proxy** | Zalo OA OpenAPI v3, `zca-js` Personal Gateway, Caddy 2 SSL |
+
+---
+
+## Kiến trúc tổng quan
+
+```text
+Zalo OA / Zalo Cá nhân (zca-js)
+        │
+        ▼
+  n8n Master Router ──► Redis 7 (Dedup, 3s Debounce, Sheets Cache 5m, Handover)
+        │
+        ├──► Zero-Cost Rule Filter (0đ) ──► Trả lời nhanh / Bỏ qua im lặng
+        │
+        └──► Quota Gate & BYOK ──► LiteLLM Proxy / Gemini API + Vision OCR
+                                        │
+                                        ▼
+                            PostgreSQL 16 + Google Sheets CRM (4 Tabs)
+```
+
+---
+
+## Cấu trúc thư mục
+
+```text
+.
+├── src/                        # Mã nguồn giao diện Web Console (React + TypeScript)
+│   ├── components/             # 5 phân hệ UI: Overview, Simulator, TenantsVault, SheetsCRM, RepoExplorer
+│   └── lib/                    # Logic xử lý pipeline, kiểu dữ liệu & dữ liệu mẫu
+├── server.ts                   # Express server phục vụ Vite, API đóng gói ZIP & Gemini AI
+├── e2e/                        # Kịch bản kiểm thử tự động Playwright
+├── zalo-ai-crm-platform/       # Bộ mã nguồn Production (22 tệp Docker, SQL, n8n JSON, docs)
+│   ├── db/                     # Schema init.sql & migrations (002_quota_and_byok, 003_sheet_mapping)
+│   ├── n8n-workflows/          # 4 workflow n8n (Master Router, Token Refresher, Health, Quota Reset)
+│   ├── litellm/                # Cấu hình LiteLLM Proxy (multi-provider routing & Redis cache)
+│   ├── zalo-personal-gateway/  # Microservice Node.js kết nối Zalo Cá nhân qua QR
+│   ├── scripts/                # setup.sh & backup.sh cho Ubuntu VPS
+│   └── docs/                   # DEPLOY_GUIDE.md & GOOGLE_SHEETS_TEMPLATE.md
+├── .env.example                # Mẫu biến môi trường cho Web App
+└── package.json
+```
+
+---
+
+## Cài đặt & chạy Web Console (Local)
 
 ### Yêu cầu
-- Node.js `>= 20` và `npm`
-- Một khóa **Google Gemini API Key**
+- **Node.js** `>= 20` và `npm`
+- **Google Gemini API Key** (để dùng tính năng AI Chat & Vision OCR trên Web Console)
 
-### Các bước chạy
+### Khởi chạy môi trường phát triển
+
 ```bash
-# 1. Cài đặt thư viện
+# 1. Cài đặt dependencies
 npm install
 
 # 2. Tạo file biến môi trường và điền GEMINI_API_KEY
 cp .env.example .env
 
-# 3. Chạy máy chủ phát triển (Express + Vite tại cổng 3000)
+# 3. Khởi động Express + Vite (mặc định http://localhost:3000)
 npm run dev
 ```
 
-Mở trình duyệt tại `http://localhost:3000`.
+Mở trình duyệt tại **`http://localhost:3000`**.
 
-### Lệnh build & kiểm thử
+### Build & chạy bản Production
+
 ```bash
-# Chạy unit test cho logic nghiệp vụ (SĐT VN, Idempotency, Handover, Debounce, Silent Error, n8n JSON)
-npx tsx --test src/lib/pipeline.test.ts
-
-# Kiểm tra kiểu TypeScript
-npm run lint
-
-# Build bản Production
 npm run build
+npm start
 ```
 
----
+### Các lệnh kiểm tra nhanh
 
-## 2. Hướng dẫn sử dụng giao diện Web ZaloFlow Ops
-
-Ứng dụng hỗ trợ chuyển đổi nhanh giao diện **Tối / Sáng** (mặc định giao diện Tối) ở góc dưới thanh bên trái hoặc nút trên thanh công cụ.
-
-| Mục điều hướng | Chức năng chính |
+| Lệnh | Mô tả |
 | --- | --- |
-| **Tổng quan & 7 Bước** | Xem chỉ số vận hành (shop, đơn hàng CRM, cảnh báo lỗi Zalo API) và theo dõi Checklist 7 bước kiểm thử trước khi bàn giao. |
-| **Giả lập Pipeline AI** | Chạy nhanh 7 kịch bản kiểm thử hoặc nhắn tin trực tiếp với vai trò **Khách hàng** (hỗ trợ tải ảnh bill/sản phẩm, tự động nén ảnh trước khi gửi OCR) và **Chủ shop (`is_self`)** (tự bật `pause_bot`, gõ `.batbot` để mở lại bot). Theo dõi trực tiếp từng bước tại bảng **Node Trace** và **Thông báo Telegram**. |
-| **Khách hàng & Token** | Thêm/tạm dừng shop trong `public.tenants`, chạy giả lập gia hạn Token Zalo OA v4 và kiểm tra kết nối QR / hàng đợi chống khóa nick của Zalo Personal Gateway (`zca-js`). |
-| **Google Sheets CRM** | Chỉnh sửa trực tiếp 4 tab chuẩn (`CauHinh`, `SanPham`, `KichBan_FAQ`, `DonHang_CRM`). Mọi thay đổi áp dụng ngay cho AI trong phòng giả lập; có nút **Sao chép TSV** để dán thẳng sang Google Sheets thật. |
-| **Mã nguồn & n8n JSON** | Xem trực tiếp 17 tệp trong `zalo-ai-crm-platform/`, tải riêng từng file workflow `.json`, điền sẵn tên miền & sinh khóa bảo mật 32-hex cho file `.env`, sau đó bấm **Tải trọn bộ (.zip)**. |
+| `npm run lint` | Kiểm tra kiểu TypeScript (`tsc --noEmit`) |
+| `npm test` | Chạy unit test cho logic nghiệp vụ & kiểm tra cấu trúc 4 workflow n8n |
+| `npm run build` | Build bundle frontend vào `dist/` |
+| `npm run test:e2e` | Chạy bộ kiểm thử Playwright |
 
 ---
 
-## 3. Triển khai chạy thật lên VPS / Cloudflare Tunnel
+## API Endpoints (`server.ts`)
 
-Sau khi tải gói `zalo-ai-crm-platform.zip` từ nút **Tải trọn bộ (.zip)** (hoặc mở trực tiếp thư mục `zalo-ai-crm-platform/`):
+| Method | Endpoint | Chức năng |
+| --- | --- | --- |
+| `GET` | `/api/bundle/files` | Trả danh sách toàn bộ tệp cấu hình trong `zalo-ai-crm-platform/` |
+| `POST` | `/api/bundle/download` | Nhúng biến `.env` tùy chỉnh và xuất file `zalo-ai-crm-platform.zip` |
+| `POST` | `/api/simulator/verify-signature` | Xác thực chữ ký SHA-256 `X-ZEvent-Signature` của Zalo OA |
+| `POST` | `/api/simulator/chat` | Xử lý hội thoại AI, nén/OCR ảnh hóa đơn và gọi tool CRM |
 
-1. Xem hướng dẫn cài đặt chi tiết từ A–Z trong **`zalo-ai-crm-platform/README.md`** (và `zalo-ai-crm-platform/docs/DEPLOY_GUIDE.md`).
-2. Trên Ubuntu VPS: điền `.env` rồi chạy `sudo bash scripts/setup.sh` để dựng trọn bộ 6 dịch vụ Docker (`Caddy`, `PostgreSQL 16`, `Redis 7`, `n8n`, `NocoDB`, `zalo-personal-gateway`).
-3. Trên máy cá nhân (test miễn phí): dùng `docker compose -f docker-compose.local-tunnel.yml up -d --build`.
-4. Import 3 file `.json` trong `zalo-ai-crm-platform/n8n-workflows/` vào n8n, gắn Credentials, tạo Google Sheet 4 tab theo `docs/GOOGLE_SHEETS_TEMPLATE.md` và trỏ Webhook Zalo OA (hoặc quét QR Zalo cá nhân) là hoàn tất.
+---
+
+## Triển khai Self-Hosted (VPS / Local Tunnel)
+
+Toàn bộ cấu hình hạ tầng nằm trong thư mục **`zalo-ai-crm-platform/`** (hoặc tải trực tiếp từ tab **Mã nguồn & n8n JSON** trên Web Console):
+
+- **Triển khai Ubuntu VPS (Production SSL):** Xem chi tiết tại [`zalo-ai-crm-platform/README.md`](./zalo-ai-crm-platform/README.md) và [`zalo-ai-crm-platform/docs/DEPLOY_GUIDE.md`](./zalo-ai-crm-platform/docs/DEPLOY_GUIDE.md).
+- **Chạy thử qua Cloudflare Tunnel:** Dùng `docker-compose.local-tunnel.yml` bên trong `zalo-ai-crm-platform/`.
+- **Thiết lập Google Sheets CRM:** Làm theo mẫu 4 tab và hướng dẫn `sheet_mapping` tại [`zalo-ai-crm-platform/docs/GOOGLE_SHEETS_TEMPLATE.md`](./zalo-ai-crm-platform/docs/GOOGLE_SHEETS_TEMPLATE.md).
